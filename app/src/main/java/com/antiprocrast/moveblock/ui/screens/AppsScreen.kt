@@ -1,5 +1,6 @@
 package com.antiprocrast.moveblock.ui.screens
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -35,13 +36,13 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -57,10 +58,12 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.graphics.drawable.toBitmap
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.antiprocrast.moveblock.data.AppSettings
 import com.antiprocrast.moveblock.data.InstalledAppInfo
 import com.antiprocrast.moveblock.data.InstalledAppsRepository
@@ -70,6 +73,7 @@ import com.antiprocrast.moveblock.permissions.PermissionsSnapshot
 import com.antiprocrast.moveblock.service.AppMonitorService
 import com.antiprocrast.moveblock.ui.theme.MbAccentBlue
 import com.antiprocrast.moveblock.ui.theme.MbPrimary
+import com.antiprocrast.moveblock.ui.theme.MbPrimaryDark
 import com.antiprocrast.moveblock.ui.theme.MbSurface
 import com.antiprocrast.moveblock.ui.theme.MbSurfaceVariant
 import com.antiprocrast.moveblock.ui.theme.MbTextSecondary
@@ -87,6 +91,8 @@ fun AppsScreen(
     modifier: Modifier = Modifier
 ) {
     val scope = rememberCoroutineScope()
+    val isServiceRunning by AppMonitorService.isRunningFlow.collectAsStateWithLifecycle()
+
     var apps by remember { mutableStateOf<List<InstalledAppInfo>>(emptyList()) }
     var isLoading by remember { mutableStateOf(true) }
     var query by remember { mutableStateOf("") }
@@ -108,7 +114,6 @@ fun AppsScreen(
                     it.packageName.lowercase().contains(trimmed)
             }
         }
-        // Выбранные для блокировки показываем в самом верху
         list.sortedWith(
             compareByDescending<InstalledAppInfo> { it.packageName in settings.blockedPackages }
                 .thenBy { it.label.lowercase() }
@@ -117,6 +122,13 @@ fun AppsScreen(
 
     val now = System.currentTimeMillis()
     val activeUnlocksCount = settings.unlockedUntilMap.count { it.value > now }
+
+    val serviceStatusText = when {
+        settings.blockingEnabled && isServiceRunning -> "работает"
+        settings.blockingEnabled && !isServiceRunning -> "запускается..."
+        !settings.blockingEnabled && isServiceRunning -> "останавливается..."
+        else -> "остановлен"
+    }
 
     LazyColumn(
         modifier = modifier.fillMaxSize(),
@@ -146,10 +158,9 @@ fun AppsScreen(
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Text(
-                                text = "Выбрано приложений: ${settings.blockedPackages.size} • " +
-                                    "Сервис: ${if (AppMonitorService.isRunning) "работает" else "остановлен"}",
+                                text = "Выбрано: ${settings.blockedPackages.size} • Сервис: $serviceStatusText",
                                 fontSize = 12.sp,
-                                color = MbTextSecondary
+                                color = if (settings.blockingEnabled && isServiceRunning) MbPrimary else MbTextSecondary
                             )
                         }
                         Switch(
@@ -229,22 +240,33 @@ fun AppsScreen(
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         UnlockMode.entries.forEach { mode ->
-                            FilterChip(
-                                selected = settings.unlockMode == mode,
-                                onClick = { scope.launch { settingsStore.setUnlockMode(mode) } },
-                                label = {
-                                    Text(
-                                        text = mode.shortTitle,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        fontSize = 13.sp
-                                    )
-                                },
-                                modifier = Modifier.weight(1f)
-                            )
+                            val selected = settings.unlockMode == mode
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (selected) MbPrimaryDark else Color.Transparent,
+                                border = BorderStroke(
+                                    width = 1.dp,
+                                    color = if (selected) MbPrimary else MbTextSecondary.copy(alpha = 0.5f)
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable { scope.launch { settingsStore.setUnlockMode(mode) } }
+                            ) {
+                                Text(
+                                    text = mode.shortTitle,
+                                    fontSize = 12.sp,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (selected) Color(0xFFD1FAE5) else MbTextSecondary,
+                                    textAlign = TextAlign.Center,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 10.dp)
+                                )
+                            }
                         }
                     }
 
@@ -254,8 +276,10 @@ fun AppsScreen(
 
                     val currentMode = settings.unlockMode
                     val currentTarget = settings.targetFor(currentMode)
+                    val targetLabel = "Цель (${currentMode.shortTitle.lowercase()})"
+
                     StepperSettingRow(
-                        label = "Цель (${currentMode.title})",
+                        label = targetLabel,
                         valueText = "$currentTarget ${currentMode.unit}",
                         onDecrement = {
                             val next = (currentTarget - currentMode.stepSize)
@@ -283,7 +307,7 @@ fun AppsScreen(
 
                     Spacer(modifier = Modifier.height(10.dp))
                     StepperSettingRow(
-                        label = "Время доступа после задания",
+                        label = "Доступ после задания",
                         valueText = "${settings.unlockDurationMinutes} мин",
                         onDecrement = {
                             scope.launch {
@@ -317,7 +341,11 @@ fun AppsScreen(
                             modifier = Modifier.size(18.dp)
                         )
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Протестировать задание сейчас", fontWeight = FontWeight.SemiBold)
+                        Text(
+                            text = "Проверить задание",
+                            maxLines = 1,
+                            fontWeight = FontWeight.SemiBold
+                        )
                     }
                 }
             }
@@ -330,7 +358,7 @@ fun AppsScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "Выбери приложения для блокировки",
+                    text = "Выбери приложения",
                     fontSize = 16.sp,
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.onSurface,
@@ -347,7 +375,7 @@ fun AppsScreen(
             OutlinedTextField(
                 value = query,
                 onValueChange = { query = it },
-                placeholder = { Text("Поиск по названию или пакету") },
+                placeholder = { Text("Поиск приложений", maxLines = 1) },
                 leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
                 trailingIcon = {
                     if (query.isNotEmpty()) {
@@ -420,7 +448,9 @@ private fun StepperSettingRow(
             text = label,
             fontSize = 14.sp,
             color = MbTextSecondary,
-            modifier = Modifier.weight(1f)
+            modifier = Modifier
+                .weight(1f)
+                .padding(end = 8.dp)
         )
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -439,6 +469,7 @@ private fun StepperSettingRow(
                 fontSize = 14.sp,
                 fontWeight = FontWeight.Bold,
                 color = MbPrimary,
+                maxLines = 1,
                 modifier = Modifier.padding(horizontal = 8.dp)
             )
             IconButton(
