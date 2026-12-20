@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Щит -->
+    <path
+        android:fillColor="#10B981"
+        android:pathData="M54,24 L76,33 L76,53 C76,66.5 66.6,78.7 54,84 C41.4,78.7 32,66.5 32,53 L32,33 Z" />
+    <!-- Молния внутри щита -->
+    <path
+        android:fillColor="#0F172A"
+        android:pathData="M56,37 L44,56 L53,56 L51,70 L64,51 L55,51 Z" />
+</vector>
