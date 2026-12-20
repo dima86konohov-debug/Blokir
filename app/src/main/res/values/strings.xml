@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">MoveBlock</string>
+    <string name="notif_channel_id">moveblock_monitor_channel</string>
+    <string name="notif_channel_name">Защита от прокрастинации</string>
+    <string name="notif_channel_desc">Постоянное уведомление фонового сервиса блокировки приложений</string>
+    <string name="notif_title">MoveBlock активен</string>
+    <string name="notif_text">Отслеживание заблокированных приложений включено</string>
+    <string name="notif_text_paused">Защита на паузе</string>
+</resources>
