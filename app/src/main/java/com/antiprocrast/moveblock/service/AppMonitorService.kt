@@ -1,0 +1,406 @@
+package com.antiprocrast.moveblock.service
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.app.usage.UsageEvents
+import android.app.usage.UsageStatsManager
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.IBinder
+import android.os.PowerManager
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
+import com.antiprocrast.moveblock.R
+import com.antiprocrast.moveblock.data.AppSettings
+import com.antiprocrast.moveblock.data.SettingsDataStore
+import com.antiprocrast.moveblock.logging.AppLogger
+import com.antiprocrast.moveblock.permissions.PermissionHelper
+import com.antiprocrast.moveblock.ui.LockActivity
+import com.antiprocrast.moveblock.ui.MainActivity
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+
+class AppMonitorService : Service() {
+
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private lateinit var settingsStore: SettingsDataStore
+    private lateinit var usageStatsManager: UsageStatsManager
+    private lateinit var powerManager: PowerManager
+
+    private var monitorJob: Job? = null
+    private var settingsJob: Job? = null
+
+    @Volatile
+    private var currentSettings: AppSettings = AppSettings()
+
+    @Volatile
+    private var isScreenInteractive: Boolean = true
+
+    @Volatile
+    private var lastKnownForegroundPkg: String? = null
+
+    private var lastQueryTimestamp: Long = 0L
+    private var lastLaunchLockTimestamp: Long = 0L
+    private var launcherPackages: Set<String> = emptySet()
+
+    private val screenReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                Intent.ACTION_SCREEN_OFF -> {
+                    isScreenInteractive = false
+                    AppLogger.d(TAG, "Экран выключен — переход в экономный режим")
+                }
+                Intent.ACTION_SCREEN_ON -> {
+                    isScreenInteractive = true
+                    AppLogger.d(TAG, "Экран включен — активный мониторинг")
+                }
+            }
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        AppLogger.init(this)
+        settingsStore = SettingsDataStore(this)
+        usageStatsManager = getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
+        powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
+        isScreenInteractive = powerManager.isInteractive
+        lastQueryTimestamp = System.currentTimeMillis() - 10_000L
+        launcherPackages = resolveLauncherPackages()
+
+        createNotificationChannel()
+        promoteToForeground(isActiveMonitoring = true)
+
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+        }
+        ContextCompat.registerReceiver(
+            this,
+            screenReceiver,
+            filter,
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+
+        isRunning = true
+        AppLogger.i(TAG, "AppMonitorService создан (launcher=$launcherPackages)")
+
+        observeSettings()
+        startMonitoringLoop()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            AppLogger.i(TAG, "Получена команда ACTION_STOP — остановка сервиса")
+            stopForegroundAndSelf()
+            return START_NOT_STICKY
+        }
+
+        promoteToForeground(isActiveMonitoring = currentSettings.blockingEnabled)
+        AppLogger.i(TAG, "AppMonitorService запущен/обновлён")
+        return START_STICKY
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onDestroy() {
+        isRunning = false
+        monitorJob?.cancel()
+        settingsJob?.cancel()
+        serviceScope.cancel()
+        runCatching { unregisterReceiver(screenReceiver) }
+        AppLogger.i(TAG, "AppMonitorService уничтожен")
+        super.onDestroy()
+    }
+
+    private fun observeSettings() {
+        settingsJob?.cancel()
+        settingsJob = serviceScope.launch {
+            settingsStore.settingsFlow.collect { updated ->
+                val wasEnabled = currentSettings.blockingEnabled
+                currentSettings = updated
+                if (wasEnabled != updated.blockingEnabled) {
+                    updateNotification(updated.blockingEnabled)
+                }
+            }
+        }
+    }
+
+    private fun startMonitoringLoop() {
+        monitorJob?.cancel()
+        monitorJob = serviceScope.launch {
+            var lastCleanupTime = 0L
+            while (isActive) {
+                try {
+                    val settings = currentSettings
+                    if (!isScreenInteractive || !settings.blockingEnabled) {
+                        delay(IDLE_POLL_INTERVAL_MS)
+                        continue
+                    }
+
+                    if (!PermissionHelper.hasUsageStatsPermission(this@AppMonitorService)) {
+                        AppLogger.w(TAG, "Нет разрешения PACKAGE_USAGE_STATS — ожидание")
+                        delay(3_000L)
+                        continue
+                    }
+
+                    val now = System.currentTimeMillis()
+                    if (now - lastCleanupTime > 60_000L) {
+                        settingsStore.clearExpiredUnlocks()
+                        lastCleanupTime = now
+                    }
+
+                    val foregroundPkg = detectForegroundPackage(now)
+                    if (foregroundPkg != null) {
+                        checkAndBlockIfNeeded(foregroundPkg, settings, now)
+                    }
+                } catch (e: Exception) {
+                    AppLogger.e(TAG, "Ошибка в цикле мониторинга", e)
+                    delay(2_000L)
+                }
+
+                delay(ACTIVE_POLL_INTERVAL_MS)
+            }
+        }
+    }
+
+    private fun detectForegroundPackage(now: Long): String? {
+        val start = (lastQueryTimestamp - 2_000L).coerceAtLeast(now - 60_000L)
+        val events = runCatching {
+            usageStatsManager.queryEvents(start, now)
+        }.onFailure { err ->
+            AppLogger.e(TAG, "Ошибка queryEvents()", err)
+        }.getOrNull()
+
+        if (events != null) {
+            val event = UsageEvents.Event()
+            var latestTime = lastQueryTimestamp
+            var latestPkg: String? = null
+
+            while (events.hasNextEvent()) {
+                events.getNextEvent(event)
+                val isForegroundEvent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    event.eventType == UsageEvents.Event.ACTIVITY_RESUMED
+                } else {
+                    @Suppress("DEPRECATION")
+                    event.eventType == UsageEvents.Event.MOVE_TO_FOREGROUND
+                }
+
+                if (isForegroundEvent && !event.packageName.isNullOrBlank()) {
+                    if (event.timeStamp >= latestTime) {
+                        latestTime = event.timeStamp
+                        latestPkg = event.packageName
+                    }
+                }
+            }
+
+            lastQueryTimestamp = now
+            if (latestPkg != null) {
+                lastKnownForegroundPkg = latestPkg
+            }
+        }
+
+        if (lastKnownForegroundPkg == null) {
+            val stats = runCatching {
+                usageStatsManager.queryUsageStats(
+                    UsageStatsManager.INTERVAL_DAILY,
+                    now - 120_000L,
+                    now
+                )
+            }.getOrNull()
+
+            lastKnownForegroundPkg = stats
+                ?.filter { !it.packageName.isNullOrBlank() }
+                ?.maxByOrNull { it.lastTimeUsed }
+                ?.packageName
+        }
+
+        return lastKnownForegroundPkg
+    }
+
+    private fun checkAndBlockIfNeeded(
+        pkg: String,
+        settings: AppSettings,
+        now: Long
+    ) {
+        if (pkg == packageName || pkg == "com.android.systemui" || pkg in launcherPackages) {
+            return
+        }
+
+        if (pkg !in settings.blockedPackages) {
+            return
+        }
+
+        if (settings.isCurrentlyUnlocked(pkg, now)) {
+            return
+        }
+
+        // Защита от повторного спама экраном блокировки, если он уже на экране
+        if (LockActivity.isVisible && LockActivity.currentBlockedPackage == pkg) {
+            return
+        }
+
+        if (now - lastLaunchLockTimestamp < LOCK_COOLDOWN_MS) {
+            return
+        }
+
+        lastLaunchLockTimestamp = now
+        AppLogger.i(TAG, "Блокировка запуска приложения: $pkg (режим=${settings.unlockMode.name})")
+
+        val lockIntent = Intent(this, LockActivity::class.java).apply {
+            addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
+            )
+            putExtra(EXTRA_BLOCKED_PACKAGE, pkg)
+        }
+
+        runCatching {
+            startActivity(lockIntent)
+        }.onFailure { err ->
+            AppLogger.e(TAG, "Не удалось запустить LockActivity для $pkg", err)
+        }
+    }
+
+    private fun resolveLauncherPackages(): Set<String> {
+        val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+        val infos = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.queryIntentActivities(
+                    intent,
+                    PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_DEFAULT_ONLY.toLong())
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.queryIntentActivities(intent, PackageManager.MATCH_DEFAULT_ONLY)
+            }
+        }.getOrDefault(emptyList())
+
+        return infos.mapNotNull { it.activityInfo?.packageName }.toSet()
+    }
+
+    private fun createNotificationChannel() {
+        val channel = NotificationChannel(
+            getString(R.string.notif_channel_id),
+            getString(R.string.notif_channel_name),
+            NotificationManager.IMPORTANCE_LOW
+        ).apply {
+            description = getString(R.string.notif_channel_desc)
+            setShowBadge(false)
+        }
+        val manager = getSystemService(NotificationManager::class.java)
+        manager.createNotificationChannel(channel)
+    }
+
+    private fun buildNotification(isActiveMonitoring: Boolean): Notification {
+        val openAppIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val pendingIntent = PendingIntent.getActivity(
+            this,
+            0,
+            openAppIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val text = if (isActiveMonitoring) {
+            getString(R.string.notif_text)
+        } else {
+            getString(R.string.notif_text_paused)
+        }
+
+        return NotificationCompat.Builder(this, getString(R.string.notif_channel_id))
+            .setSmallIcon(R.drawable.ic_stat_shield)
+            .setContentTitle(getString(R.string.notif_title))
+            .setContentText(text)
+            .setContentIntent(pendingIntent)
+            .setOngoing(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .build()
+    }
+
+    private fun updateNotification(isActiveMonitoring: Boolean) {
+        runCatching {
+            val manager = getSystemService(NotificationManager::class.java)
+            manager.notify(NOTIFICATION_ID, buildNotification(isActiveMonitoring))
+        }
+    }
+
+    private fun promoteToForeground(isActiveMonitoring: Boolean) {
+        val notification = buildNotification(isActiveMonitoring)
+        val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+        } else {
+            0
+        }
+        runCatching {
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
+        }.onFailure { err ->
+            AppLogger.e(TAG, "Не удалось перевести сервис в Foreground", err)
+            stopSelf()
+        }
+    }
+
+    private fun stopForegroundAndSelf() {
+        runCatching {
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        }
+        stopSelf()
+    }
+
+    companion object {
+        private const val TAG = "AppMonitorService"
+        private const val NOTIFICATION_ID = 1001
+        private const val ACTIVE_POLL_INTERVAL_MS = 800L
+        private const val IDLE_POLL_INTERVAL_MS = 2_500L
+        private const val LOCK_COOLDOWN_MS = 1_500L
+
+        const val ACTION_START = "com.antiprocrast.moveblock.action.START"
+        const val ACTION_STOP = "com.antiprocrast.moveblock.action.STOP"
+        const val EXTRA_BLOCKED_PACKAGE = "extra_blocked_package"
+
+        @Volatile
+        var isRunning: Boolean = false
+            private set
+
+        fun start(context: Context) {
+            val intent = Intent(context, AppMonitorService::class.java).apply {
+                action = ACTION_START
+            }
+            runCatching {
+                ContextCompat.startForegroundService(context, intent)
+            }.onFailure { err ->
+                AppLogger.e(TAG, "Не удалось вызвать startForegroundService", err)
+            }
+        }
+
+        fun stop(context: Context) {
+            val intent = Intent(context, AppMonitorService::class.java).apply {
+                action = ACTION_STOP
+            }
+            runCatching {
+                context.stopService(intent)
+            }.onFailure { err ->
+                AppLogger.e(TAG, "Не удалось остановить сервис", err)
+            }
+        }
+    }
+}
