@@ -32,6 +32,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
@@ -88,7 +91,11 @@ class AppMonitorService : Service() {
         launcherPackages = resolveLauncherPackages()
 
         createNotificationChannel()
-        promoteToForeground(isActiveMonitoring = true)
+        val promoted = promoteToForeground(isActiveMonitoring = true)
+        if (!promoted) {
+            setRunningState(false)
+            return
+        }
 
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_OFF)
@@ -101,7 +108,7 @@ class AppMonitorService : Service() {
             ContextCompat.RECEIVER_NOT_EXPORTED
         )
 
-        isRunning = true
+        setRunningState(true)
         AppLogger.i(TAG, "AppMonitorService создан (launcher=$launcherPackages)")
 
         observeSettings()
@@ -115,19 +122,22 @@ class AppMonitorService : Service() {
             return START_NOT_STICKY
         }
 
-        promoteToForeground(isActiveMonitoring = currentSettings.blockingEnabled)
-        AppLogger.i(
-            TAG,
-            "AppMonitorService активен (enabled=${currentSettings.blockingEnabled}, " +
-                "заблокировано=${currentSettings.blockedPackages.size})"
-        )
+        val promoted = promoteToForeground(isActiveMonitoring = currentSettings.blockingEnabled)
+        if (promoted) {
+            setRunningState(true)
+            AppLogger.i(
+                TAG,
+                "AppMonitorService активен (enabled=${currentSettings.blockingEnabled}, " +
+                    "заблокировано=${currentSettings.blockedPackages.size})"
+            )
+        }
         return START_STICKY
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
-        isRunning = false
+        setRunningState(false)
         monitorJob?.cancel()
         settingsJob?.cancel()
         serviceScope.cancel()
@@ -204,8 +214,6 @@ class AppMonitorService : Service() {
     }
 
     private fun detectForegroundPackage(now: Long): String? {
-        // Всегда запрашиваем с запасом назад от последнего реального события,
-        // чтобы поймать отложенную запись UsageStatsService.
         val windowStart = if (lastEventTimestamp > 0L) {
             (lastEventTimestamp - EVENT_LOOKBACK_MS).coerceAtLeast(now - MAX_LOOKBACK_MS)
         } else {
@@ -289,7 +297,6 @@ class AppMonitorService : Service() {
             return
         }
 
-        // Защита от повторного спама экраном блокировки, если он уже на экране
         if (LockActivity.isVisible && LockActivity.currentBlockedPackage == pkg) {
             return
         }
@@ -383,22 +390,24 @@ class AppMonitorService : Service() {
         }
     }
 
-    private fun promoteToForeground(isActiveMonitoring: Boolean) {
+    private fun promoteToForeground(isActiveMonitoring: Boolean): Boolean {
         val notification = buildNotification(isActiveMonitoring)
         val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
         } else {
             0
         }
-        runCatching {
+        return runCatching {
             ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
+            true
         }.onFailure { err ->
             AppLogger.e(TAG, "Не удалось перевести сервис в Foreground", err)
             stopSelf()
-        }
+        }.getOrDefault(false)
     }
 
     private fun stopForegroundAndSelf() {
+        setRunningState(false)
         runCatching {
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         }
@@ -419,9 +428,17 @@ class AppMonitorService : Service() {
         const val ACTION_STOP = "com.antiprocrast.moveblock.action.STOP"
         const val EXTRA_BLOCKED_PACKAGE = "extra_blocked_package"
 
+        private val _isRunningFlow = MutableStateFlow(false)
+        val isRunningFlow: StateFlow<Boolean> = _isRunningFlow.asStateFlow()
+
         @Volatile
         var isRunning: Boolean = false
             private set
+
+        private fun setRunningState(running: Boolean) {
+            isRunning = running
+            _isRunningFlow.value = running
+        }
 
         fun start(context: Context) {
             val intent = Intent(context, AppMonitorService::class.java).apply {
