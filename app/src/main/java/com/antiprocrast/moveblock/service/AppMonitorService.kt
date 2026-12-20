@@ -54,8 +54,12 @@ class AppMonitorService : Service() {
     @Volatile
     private var lastKnownForegroundPkg: String? = null
 
-    private var lastQueryTimestamp: Long = 0L
+    // Время последнего РЕАЛЬНО обработанного события (а не текущего времени опроса!),
+    // чтобы не пропускать события, которые Android UsageStatsService сбросил с задержкой.
+    private var lastEventTimestamp: Long = 0L
+    private var lastLoggedForegroundPkg: String? = null
     private var lastLaunchLockTimestamp: Long = 0L
+    private var lastUnlockLogTimestamp: Long = 0L
     private var launcherPackages: Set<String> = emptySet()
 
     private val screenReceiver = object : BroadcastReceiver() {
@@ -80,7 +84,7 @@ class AppMonitorService : Service() {
         usageStatsManager = getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
         powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
         isScreenInteractive = powerManager.isInteractive
-        lastQueryTimestamp = System.currentTimeMillis() - 10_000L
+        lastEventTimestamp = 0L
         launcherPackages = resolveLauncherPackages()
 
         createNotificationChannel()
@@ -112,7 +116,11 @@ class AppMonitorService : Service() {
         }
 
         promoteToForeground(isActiveMonitoring = currentSettings.blockingEnabled)
-        AppLogger.i(TAG, "AppMonitorService запущен/обновлён")
+        AppLogger.i(
+            TAG,
+            "AppMonitorService активен (enabled=${currentSettings.blockingEnabled}, " +
+                "заблокировано=${currentSettings.blockedPackages.size})"
+        )
         return START_STICKY
     }
 
@@ -133,9 +141,21 @@ class AppMonitorService : Service() {
         settingsJob = serviceScope.launch {
             settingsStore.settingsFlow.collect { updated ->
                 val wasEnabled = currentSettings.blockingEnabled
+                val prevBlocked = currentSettings.blockedPackages
                 currentSettings = updated
+
                 if (wasEnabled != updated.blockingEnabled) {
                     updateNotification(updated.blockingEnabled)
+                    AppLogger.i(
+                        TAG,
+                        "Статус защиты изменён: ${if (updated.blockingEnabled) "ВКЛ" else "ВЫКЛ"}"
+                    )
+                }
+                if (prevBlocked != updated.blockedPackages) {
+                    AppLogger.i(
+                        TAG,
+                        "Список блокировки обновлён (${updated.blockedPackages.size}): ${updated.blockedPackages}"
+                    )
                 }
             }
         }
@@ -167,6 +187,10 @@ class AppMonitorService : Service() {
 
                     val foregroundPkg = detectForegroundPackage(now)
                     if (foregroundPkg != null) {
+                        if (foregroundPkg != lastLoggedForegroundPkg) {
+                            lastLoggedForegroundPkg = foregroundPkg
+                            AppLogger.d(TAG, "Активное приложение: $foregroundPkg")
+                        }
                         checkAndBlockIfNeeded(foregroundPkg, settings, now)
                     }
                 } catch (e: Exception) {
@@ -180,17 +204,24 @@ class AppMonitorService : Service() {
     }
 
     private fun detectForegroundPackage(now: Long): String? {
-        val start = (lastQueryTimestamp - 2_000L).coerceAtLeast(now - 60_000L)
+        // Всегда запрашиваем с запасом назад от последнего реального события,
+        // чтобы поймать отложенную запись UsageStatsService.
+        val windowStart = if (lastEventTimestamp > 0L) {
+            (lastEventTimestamp - EVENT_LOOKBACK_MS).coerceAtLeast(now - MAX_LOOKBACK_MS)
+        } else {
+            now - INITIAL_LOOKBACK_MS
+        }
+
         val events = runCatching {
-            usageStatsManager.queryEvents(start, now)
+            usageStatsManager.queryEvents(windowStart, now)
         }.onFailure { err ->
             AppLogger.e(TAG, "Ошибка queryEvents()", err)
         }.getOrNull()
 
         if (events != null) {
             val event = UsageEvents.Event()
-            var latestTime = lastQueryTimestamp
-            var latestPkg: String? = null
+            var newestTimestamp = lastEventTimestamp
+            var newestPkg: String? = null
 
             while (events.hasNextEvent()) {
                 events.getNextEvent(event)
@@ -202,16 +233,16 @@ class AppMonitorService : Service() {
                 }
 
                 if (isForegroundEvent && !event.packageName.isNullOrBlank()) {
-                    if (event.timeStamp >= latestTime) {
-                        latestTime = event.timeStamp
-                        latestPkg = event.packageName
+                    if (event.timeStamp > newestTimestamp) {
+                        newestTimestamp = event.timeStamp
+                        newestPkg = event.packageName
                     }
                 }
             }
 
-            lastQueryTimestamp = now
-            if (latestPkg != null) {
-                lastKnownForegroundPkg = latestPkg
+            if (newestPkg != null) {
+                lastEventTimestamp = newestTimestamp
+                lastKnownForegroundPkg = newestPkg
             }
         }
 
@@ -247,6 +278,14 @@ class AppMonitorService : Service() {
         }
 
         if (settings.isCurrentlyUnlocked(pkg, now)) {
+            if (now - lastUnlockLogTimestamp > 15_000L) {
+                lastUnlockLogTimestamp = now
+                val remSec = settings.remainingUnlockSeconds(pkg, now)
+                AppLogger.d(
+                    TAG,
+                    "'$pkg' временно разблокировано (осталось ${remSec / 60}м ${remSec % 60}с)"
+                )
+            }
             return
         }
 
@@ -369,9 +408,12 @@ class AppMonitorService : Service() {
     companion object {
         private const val TAG = "AppMonitorService"
         private const val NOTIFICATION_ID = 1001
-        private const val ACTIVE_POLL_INTERVAL_MS = 800L
+        private const val ACTIVE_POLL_INTERVAL_MS = 700L
         private const val IDLE_POLL_INTERVAL_MS = 2_500L
         private const val LOCK_COOLDOWN_MS = 1_500L
+        private const val EVENT_LOOKBACK_MS = 5_000L
+        private const val INITIAL_LOOKBACK_MS = 20_000L
+        private const val MAX_LOOKBACK_MS = 120_000L
 
         const val ACTION_START = "com.antiprocrast.moveblock.action.START"
         const val ACTION_STOP = "com.antiprocrast.moveblock.action.STOP"
