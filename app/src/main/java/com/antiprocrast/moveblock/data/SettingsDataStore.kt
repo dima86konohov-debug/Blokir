@@ -7,6 +7,7 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
+import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
@@ -15,11 +16,18 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.antiprocrast.moveblock.logging.AppLogger
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import java.io.IOException
 
 private val Context.moveBlockDataStore: DataStore<Preferences> by preferencesDataStore(
     name = "moveblock_settings"
+)
+
+data class StepProgress(
+    val savedSteps: Int = 0,
+    val lastHardwareTotal: Float = -1f,
+    val isActive: Boolean = false
 )
 
 class SettingsDataStore(context: Context) {
@@ -38,6 +46,9 @@ class SettingsDataStore(context: Context) {
         val STRICT_MODE = stringPreferencesKey("strict_mode")
         val FREEZE_UNTIL_MILLIS = longPreferencesKey("freeze_until_millis")
         val PENDING_ACTION_SERIALIZED = stringPreferencesKey("pending_action")
+        val STEP_SAVED_COUNT = intPreferencesKey("step_saved_count")
+        val STEP_LAST_HW_TOTAL = floatPreferencesKey("step_last_hw_total")
+        val STEP_SESSION_ACTIVE = booleanPreferencesKey("step_session_active")
     }
 
     val settingsFlow: Flow<AppSettings> = dataStore.data
@@ -68,6 +79,39 @@ class SettingsDataStore(context: Context) {
                 pendingAction = PendingAction.deserialize(prefs[Keys.PENDING_ACTION_SERIALIZED])
             )
         }
+
+    suspend fun loadStepProgress(): StepProgress {
+        val prefs = dataStore.data
+            .catch { exception ->
+                if (exception is IOException) emit(emptyPreferences()) else throw exception
+            }
+            .first()
+        return StepProgress(
+            savedSteps = (prefs[Keys.STEP_SAVED_COUNT] ?: 0).coerceAtLeast(0),
+            lastHardwareTotal = prefs[Keys.STEP_LAST_HW_TOTAL] ?: -1f,
+            isActive = prefs[Keys.STEP_SESSION_ACTIVE] ?: false
+        )
+    }
+
+    suspend fun saveStepProgress(
+        savedSteps: Int,
+        lastHardwareTotal: Float,
+        isActive: Boolean
+    ) {
+        dataStore.edit { prefs ->
+            prefs[Keys.STEP_SAVED_COUNT] = savedSteps.coerceAtLeast(0)
+            prefs[Keys.STEP_LAST_HW_TOTAL] = lastHardwareTotal
+            prefs[Keys.STEP_SESSION_ACTIVE] = isActive
+        }
+    }
+
+    suspend fun clearStepProgress() {
+        dataStore.edit { prefs ->
+            prefs[Keys.STEP_SAVED_COUNT] = 0
+            prefs[Keys.STEP_LAST_HW_TOTAL] = -1f
+            prefs[Keys.STEP_SESSION_ACTIVE] = false
+        }
+    }
 
     suspend fun setBlockingEnabled(enabled: Boolean) {
         dataStore.edit { prefs ->
