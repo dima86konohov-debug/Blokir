@@ -25,8 +25,8 @@ jobs:
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.ANDROID_KEYALIAS || secrets.KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD || secrets.KEY_PASSWORD || secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ALIAS_FIRST: ${{ secrets.ANDROID_KEYALIAS }}
+          ALIAS_SECOND: ${{ secrets.KEY_ALIAS }}
         run: |
           if [ -z "$ANDROID_KEYSTORE_BASE64" ]; then
             echo "::error::Секрет ANDROID_KEYSTORE_BASE64 пуст!"
@@ -36,15 +36,36 @@ jobs:
             echo "::error::Секрет ANDROID_KEYSTORE_PASSWORD пуст!"
             exit 1
           fi
-          if [ -z "$KEY_ALIAS" ]; then
-            echo "::error::Не задан секрет ANDROID_KEYALIAS или KEY_ALIAS!"
-            exit 1
-          fi
+
           KS_FILE="$RUNNER_TEMP/custom-keystore.jks"
           echo "$ANDROID_KEYSTORE_BASE64" | tr -d '\n\r ' | base64 -d > "$KS_FILE"
           echo "Размер ключа: $(wc -c < "$KS_FILE") байт"
-          echo "Проверка ключа (SHA-256):"
-          keytool -list -v -keystore "$KS_FILE" -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" 2>&1 | grep -iE "SHA256|keytool error|error" | head -n 5 || true
+
+          A1="$(printf '%s' "$ALIAS_FIRST" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+          A2="$(printf '%s' "$ALIAS_SECOND" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+          FINAL_ALIAS=""
+
+          if [ -n "$A1" ] && LC_ALL=C keytool -list -keystore "$KS_FILE" -storepass "$KEYSTORE_PASSWORD" -alias "$A1" >/dev/null 2>&1; then
+            FINAL_ALIAS="$A1"
+            echo "Найден alias из ANDROID_KEYALIAS."
+          elif [ -n "$A2" ] && LC_ALL=C keytool -list -keystore "$KS_FILE" -storepass "$KEYSTORE_PASSWORD" -alias "$A2" >/dev/null 2>&1; then
+            FINAL_ALIAS="$A2"
+            echo "Найден alias из KEY_ALIAS."
+          else
+            FINAL_ALIAS="$(LC_ALL=C keytool -list -keystore "$KS_FILE" -storepass "$KEYSTORE_PASSWORD" | awk -F',' '/PrivateKeyEntry/ {print $1; exit}' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+            if [ -n "$FINAL_ALIAS" ]; then
+              echo "Alias из секретов не совпал — автоматически выбран ключ из хранилища."
+            else
+              echo "::error::Не удалось найти PrivateKeyEntry в хранилище! Проверь ANDROID_KEYSTORE_PASSWORD."
+              LC_ALL=C keytool -list -keystore "$KS_FILE" -storepass "$KEYSTORE_PASSWORD" || true
+              exit 1
+            fi
+          fi
+
+          echo "KEY_ALIAS=$FINAL_ALIAS" >> "$GITHUB_ENV"
+          echo "KEYSTORE_PATH=$KS_FILE" >> "$GITHUB_ENV"
+          echo "Отпечаток выбранного ключа:"
+          LC_ALL=C keytool -list -v -keystore "$KS_FILE" -storepass "$KEYSTORE_PASSWORD" -alias "$FINAL_ALIAS" 2>&1 | grep -iE "SHA256|keytool error|error" | head -n 5 || true
 
       - name: Accept Android SDK licenses
         run: |
@@ -59,9 +80,7 @@ jobs:
 
       - name: Build Debug APK
         env:
-          KEYSTORE_PATH: ${{ runner.temp }}/custom-keystore.jks
           KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.ANDROID_KEYALIAS || secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD || secrets.KEY_PASSWORD || secrets.ANDROID_KEYSTORE_PASSWORD }}
         run: |
           if [ -f "./gradlew" ] && [ -f "gradle/wrapper/gradle-wrapper.jar" ]; then
