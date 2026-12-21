@@ -21,21 +21,30 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Restore persistent debug keystore
+      - name: Restore custom keystore
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEYALIAS || secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD || secrets.KEY_PASSWORD || secrets.ANDROID_KEYSTORE_PASSWORD }}
         run: |
           if [ -z "$ANDROID_KEYSTORE_BASE64" ]; then
-            echo "::error::Секрет ANDROID_KEYSTORE_BASE64 пуст или не найден в Repository secrets!"
+            echo "::error::Секрет ANDROID_KEYSTORE_BASE64 пуст!"
             exit 1
           fi
-          KEYSTORE_DIR="$HOME/.android"
-          mkdir -p "$KEYSTORE_DIR"
-          echo "$ANDROID_KEYSTORE_BASE64" | tr -d '\n\r ' | base64 -d > "$KEYSTORE_DIR/debug.keystore"
-          echo "ANDROID_USER_HOME=$KEYSTORE_DIR" >> "$GITHUB_ENV"
-          echo "Размер ключа: $(wc -c < "$KEYSTORE_DIR/debug.keystore") байт"
-          echo "Проверка ключа (ожидается пароль android, alias androiddebugkey):"
-          keytool -list -v -keystore "$KEYSTORE_DIR/debug.keystore" -storepass android -alias androiddebugkey 2>&1 | grep -iE "SHA256|keytool error|error" | head -n 5 || true
+          if [ -z "$KEYSTORE_PASSWORD" ]; then
+            echo "::error::Секрет ANDROID_KEYSTORE_PASSWORD пуст!"
+            exit 1
+          fi
+          if [ -z "$KEY_ALIAS" ]; then
+            echo "::error::Не задан секрет ANDROID_KEYALIAS или KEY_ALIAS!"
+            exit 1
+          fi
+          KS_FILE="$RUNNER_TEMP/custom-keystore.jks"
+          echo "$ANDROID_KEYSTORE_BASE64" | tr -d '\n\r ' | base64 -d > "$KS_FILE"
+          echo "Размер ключа: $(wc -c < "$KS_FILE") байт"
+          echo "Проверка ключа (SHA-256):"
+          keytool -list -v -keystore "$KS_FILE" -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" 2>&1 | grep -iE "SHA256|keytool error|error" | head -n 5 || true
 
       - name: Accept Android SDK licenses
         run: |
@@ -49,6 +58,11 @@ jobs:
           gradle-version: "8.10.2"
 
       - name: Build Debug APK
+        env:
+          KEYSTORE_PATH: ${{ runner.temp }}/custom-keystore.jks
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEYALIAS || secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD || secrets.KEY_PASSWORD || secrets.ANDROID_KEYSTORE_PASSWORD }}
         run: |
           if [ -f "./gradlew" ] && [ -f "gradle/wrapper/gradle-wrapper.jar" ]; then
             chmod +x gradlew
