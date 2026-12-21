@@ -213,6 +213,7 @@ fun LockExerciseScreen(
                     StepsUnlockContent(
                         targetSteps = target,
                         subtitleText = subtitleText,
+                        persistProgress = !isTestMode && !isConfirmMode,
                         onCompleted = {
                             if (!unlockedTriggered) {
                                 unlockedTriggered = true
@@ -290,6 +291,7 @@ fun LockExerciseScreen(
 private fun StepsUnlockContent(
     targetSteps: Int,
     subtitleText: String,
+    persistProgress: Boolean,
     onCompleted: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -297,13 +299,14 @@ private fun StepsUnlockContent(
     val stepManager = remember { StepCounterManager(context) }
     val stepState by stepManager.state.collectAsStateWithLifecycle()
 
-    DisposableEffect(Unit) {
-        stepManager.start()
+    DisposableEffect(persistProgress) {
+        stepManager.start(persistProgress = persistProgress)
         onDispose { stepManager.stop() }
     }
 
     LaunchedEffect(stepState.steps, targetSteps) {
         if (stepState.steps >= targetSteps && targetSteps > 0) {
+            stepManager.completeSession()
             onCompleted()
         }
     }
@@ -367,7 +370,7 @@ private fun StepsUnlockContent(
             }
         }
 
-        Spacer(modifier = Modifier.height(22.dp))
+        Spacer(modifier = Modifier.height(20.dp))
 
         Text(
             text = stepState.sensorModeLabel,
@@ -382,6 +385,16 @@ private fun StepsUnlockContent(
                 .background(MbSurface)
                 .padding(horizontal = 16.dp, vertical = 8.dp)
         )
+
+        if (persistProgress && stepState.sensorAvailable && !stepState.isUsingFallback) {
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = "Прогресс сохраняется — экран можно выключить",
+                fontSize = 12.sp,
+                color = MbTextSecondary,
+                textAlign = TextAlign.Center
+            )
+        }
 
         Spacer(modifier = Modifier.height(10.dp))
 
