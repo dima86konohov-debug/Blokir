@@ -2,11 +2,13 @@ package com.antiprocrast.moveblock.data
 
 import android.content.Context
 import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
@@ -33,6 +35,9 @@ class SettingsDataStore(context: Context) {
         val TARGET_PUSHUPS = intPreferencesKey("target_pushups")
         val UNLOCK_DURATION_MINUTES = intPreferencesKey("unlock_duration_minutes")
         val UNLOCKED_UNTIL_SERIALIZED = stringPreferencesKey("unlocked_until_map")
+        val STRICT_MODE = stringPreferencesKey("strict_mode")
+        val FREEZE_UNTIL_MILLIS = longPreferencesKey("freeze_until_millis")
+        val PENDING_ACTION_SERIALIZED = stringPreferencesKey("pending_action")
     }
 
     val settingsFlow: Flow<AppSettings> = dataStore.data
@@ -57,7 +62,10 @@ class SettingsDataStore(context: Context) {
                     .coerceIn(UnlockMode.PUSHUPS.minTarget, UnlockMode.PUSHUPS.maxTarget),
                 unlockDurationMinutes = (prefs[Keys.UNLOCK_DURATION_MINUTES] ?: 15)
                     .coerceIn(1, 120),
-                unlockedUntilMap = deserializeUnlockMap(prefs[Keys.UNLOCKED_UNTIL_SERIALIZED])
+                unlockedUntilMap = deserializeUnlockMap(prefs[Keys.UNLOCKED_UNTIL_SERIALIZED]),
+                strictMode = StrictModeType.fromName(prefs[Keys.STRICT_MODE]),
+                freezeUntilMillis = prefs[Keys.FREEZE_UNTIL_MILLIS] ?: 0L,
+                pendingAction = PendingAction.deserialize(prefs[Keys.PENDING_ACTION_SERIALIZED])
             )
         }
 
@@ -147,6 +155,149 @@ class SettingsDataStore(context: Context) {
             prefs[Keys.UNLOCKED_UNTIL_SERIALIZED] = ""
         }
         AppLogger.i("SettingsDataStore", "Все временные разблокировки сброшены")
+    }
+
+    suspend fun enableStrictChallenge() {
+        dataStore.edit { prefs ->
+            prefs[Keys.STRICT_MODE] = StrictModeType.CHALLENGE.name
+            prefs[Keys.FREEZE_UNTIL_MILLIS] = 0L
+            prefs[Keys.PENDING_ACTION_SERIALIZED] = ""
+        }
+        AppLogger.i("SettingsDataStore", "Включён строгий режим: Через задание")
+    }
+
+    suspend fun enableStrictCooldown() {
+        dataStore.edit { prefs ->
+            prefs[Keys.STRICT_MODE] = StrictModeType.COOLDOWN.name
+            prefs[Keys.FREEZE_UNTIL_MILLIS] = 0L
+            prefs[Keys.PENDING_ACTION_SERIALIZED] = ""
+        }
+        AppLogger.i("SettingsDataStore", "Включён строгий режим: Пауза 15 минут")
+    }
+
+    suspend fun enableStrictFreeze(hours: Int) {
+        val safeHours = hours.coerceIn(1, 72)
+        val until = System.currentTimeMillis() + safeHours * 3_600_000L
+        dataStore.edit { prefs ->
+            prefs[Keys.STRICT_MODE] = StrictModeType.FREEZE.name
+            prefs[Keys.FREEZE_UNTIL_MILLIS] = until
+            prefs[Keys.PENDING_ACTION_SERIALIZED] = ""
+        }
+        AppLogger.i("SettingsDataStore", "Включена заморозка настроек на $safeHours ч")
+    }
+
+    suspend fun clearExpiredFreeze() {
+        val now = System.currentTimeMillis()
+        dataStore.edit { prefs ->
+            val mode = StrictModeType.fromName(prefs[Keys.STRICT_MODE])
+            val until = prefs[Keys.FREEZE_UNTIL_MILLIS] ?: 0L
+            if (mode == StrictModeType.FREEZE && until <= now) {
+                prefs[Keys.STRICT_MODE] = StrictModeType.OFF.name
+                prefs[Keys.FREEZE_UNTIL_MILLIS] = 0L
+                AppLogger.i("SettingsDataStore", "Срок заморозки настроек истёк — обычный режим")
+            }
+        }
+    }
+
+    suspend fun schedulePendingAction(action: PendingAction, delayMinutes: Int = 15) {
+        val executeAt = System.currentTimeMillis() + delayMinutes.coerceIn(1, 180) * 60_000L
+        val scheduled = action.copy(executeAtMillis = executeAt)
+        dataStore.edit { prefs ->
+            prefs[Keys.PENDING_ACTION_SERIALIZED] = scheduled.serialize()
+        }
+        AppLogger.i(
+            "SettingsDataStore",
+            "Запрос отложен на $delayMinutes мин: ${scheduled.description}"
+        )
+    }
+
+    suspend fun cancelPendingAction() {
+        dataStore.edit { prefs ->
+            prefs[Keys.PENDING_ACTION_SERIALIZED] = ""
+        }
+        AppLogger.i("SettingsDataStore", "Отложенный запрос отменён пользователем")
+    }
+
+    suspend fun applyPendingActionIfDue(): String? {
+        val now = System.currentTimeMillis()
+        var appliedDesc: String? = null
+        dataStore.edit { prefs ->
+            val pending = PendingAction.deserialize(prefs[Keys.PENDING_ACTION_SERIALIZED])
+                ?: return@edit
+            if (pending.executeAtMillis <= now) {
+                applyGuardedActionInPrefs(prefs, pending)
+                prefs[Keys.PENDING_ACTION_SERIALIZED] = ""
+                appliedDesc = pending.description
+            }
+        }
+        if (appliedDesc != null) {
+            AppLogger.i("SettingsDataStore", "Применено отложенное изменение: $appliedDesc")
+        }
+        return appliedDesc
+    }
+
+    suspend fun applyGuardedAction(action: PendingAction) {
+        dataStore.edit { prefs ->
+            applyGuardedActionInPrefs(prefs, action)
+            prefs[Keys.PENDING_ACTION_SERIALIZED] = ""
+        }
+        AppLogger.i("SettingsDataStore", "Выполнено защищённое изменение: ${action.description}")
+    }
+
+    private fun applyGuardedActionInPrefs(
+        prefs: MutablePreferences,
+        action: PendingAction
+    ) {
+        when (action.type) {
+            GuardedActionType.DISABLE_BLOCKING -> {
+                prefs[Keys.BLOCKING_ENABLED] = false
+            }
+
+            GuardedActionType.UNBLOCK_APP -> {
+                val pkg = action.strValue
+                val current = prefs[Keys.BLOCKED_PACKAGES]?.toMutableSet() ?: mutableSetOf()
+                current.remove(pkg)
+                prefs[Keys.BLOCKED_PACKAGES] = current
+                val map = deserializeUnlockMap(prefs[Keys.UNLOCKED_UNTIL_SERIALIZED]).toMutableMap()
+                map.remove(pkg)
+                prefs[Keys.UNLOCKED_UNTIL_SERIALIZED] = serializeUnlockMap(map)
+            }
+
+            GuardedActionType.SET_UNLOCK_MODE -> {
+                val mode = UnlockMode.fromName(action.strValue)
+                prefs[Keys.UNLOCK_MODE] = mode.name
+            }
+
+            GuardedActionType.SET_TARGET_STEPS -> {
+                prefs[Keys.TARGET_STEPS] = action.intValue
+                    .coerceIn(UnlockMode.STEPS.minTarget, UnlockMode.STEPS.maxTarget)
+            }
+
+            GuardedActionType.SET_TARGET_SQUATS -> {
+                prefs[Keys.TARGET_SQUATS] = action.intValue
+                    .coerceIn(UnlockMode.SQUATS.minTarget, UnlockMode.SQUATS.maxTarget)
+            }
+
+            GuardedActionType.SET_TARGET_PUSHUPS -> {
+                prefs[Keys.TARGET_PUSHUPS] = action.intValue
+                    .coerceIn(UnlockMode.PUSHUPS.minTarget, UnlockMode.PUSHUPS.maxTarget)
+            }
+
+            GuardedActionType.SET_UNLOCK_DURATION -> {
+                prefs[Keys.UNLOCK_DURATION_MINUTES] = action.intValue.coerceIn(1, 120)
+            }
+
+            GuardedActionType.DISABLE_STRICT_MODE -> {
+                prefs[Keys.STRICT_MODE] = StrictModeType.OFF.name
+                prefs[Keys.FREEZE_UNTIL_MILLIS] = 0L
+            }
+
+            GuardedActionType.CHANGE_STRICT_MODE -> {
+                val targetMode = StrictModeType.fromName(action.strValue)
+                prefs[Keys.STRICT_MODE] = targetMode.name
+                prefs[Keys.FREEZE_UNTIL_MILLIS] = 0L
+            }
+        }
     }
 
     private fun serializeUnlockMap(map: Map<String, Long>): String {
