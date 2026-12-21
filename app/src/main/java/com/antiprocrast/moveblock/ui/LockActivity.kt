@@ -2,6 +2,7 @@ package com.antiprocrast.moveblock.ui
 
 import android.content.Intent
 import android.graphics.Color
+import android.graphics.drawable.Drawable
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
@@ -30,6 +31,7 @@ class LockActivity : ComponentActivity() {
 
     private var blockedPackageState by mutableStateOf("")
     private var blockedLabelState by mutableStateOf("")
+    private var blockedIconState by mutableStateOf<Drawable?>(null)
     private var isTestModeState by mutableStateOf(false)
     private var settingsState by mutableStateOf<AppSettings?>(null)
 
@@ -63,6 +65,7 @@ class LockActivity : ComponentActivity() {
                 val settings = settingsState ?: return@MoveBlockTheme
                 LockExerciseScreen(
                     blockedAppLabel = blockedLabelState,
+                    blockedAppIcon = blockedIconState,
                     initialMode = settings.unlockMode,
                     targetForMode = { mode -> settings.targetFor(mode) },
                     unlockDurationMinutes = settings.unlockDurationMinutes,
@@ -130,6 +133,11 @@ class LockActivity : ComponentActivity() {
             isTest -> "Проверка упражнения"
             pkg.isNotBlank() -> appsRepository.getAppLabel(pkg)
             else -> "Приложение"
+        }
+        blockedIconState = if (!isTest && pkg.isNotBlank()) {
+            runCatching { packageManager.getApplicationIcon(pkg) }.getOrNull()
+        } else {
+            null
         }
         currentBlockedPackage = if (isTest) null else pkg.ifBlank { null }
     }
