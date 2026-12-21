@@ -136,8 +136,18 @@ fun AppsScreen(
         isLoading = false
     }
 
+    // Автоматически снимаем «застрявший» строгий режим, если защита приложений выключена
+    LaunchedEffect(settings.blockingEnabled, settings.strictMode, settings.pendingAction) {
+        if (!settings.blockingEnabled &&
+            (settings.strictMode != StrictModeType.OFF || settings.pendingAction != null)
+        ) {
+            settingsStore.resetStrictModeWhenProtectionOff()
+        }
+    }
+
     // Проверка и применение отложенного действия / истекшей заморозки
-    LaunchedEffect(settings.strictMode, settings.freezeUntilMillis, settings.pendingAction) {
+    LaunchedEffect(settings.blockingEnabled, settings.strictMode, settings.freezeUntilMillis, settings.pendingAction) {
+        if (!settings.blockingEnabled) return@LaunchedEffect
         while (true) {
             val now = System.currentTimeMillis()
             nowMillis = now
@@ -159,14 +169,22 @@ fun AppsScreen(
         }
     }
 
-    val effectiveStrict = settings.effectiveStrictMode(nowMillis)
-    val isFreezeActive = settings.isFreezeActive(nowMillis)
+    val effectiveStrict = if (settings.blockingEnabled) {
+        settings.effectiveStrictMode(nowMillis)
+    } else {
+        StrictModeType.OFF
+    }
+    val isFreezeActive = settings.blockingEnabled && settings.isFreezeActive(nowMillis)
 
     // Единая точка проверки всех ослабляющих действий
     fun requestGuardedAction(
         action: PendingAction,
         onAllowedImmediately: suspend () -> Unit
     ) {
+        if (!settings.blockingEnabled) {
+            scope.launch { onAllowedImmediately() }
+            return
+        }
         when (settings.effectiveStrictMode(System.currentTimeMillis())) {
             StrictModeType.OFF -> {
                 scope.launch { onAllowedImmediately() }
@@ -432,11 +450,12 @@ fun AppsScreen(
 
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = when (effectiveStrict) {
-                            StrictModeType.OFF -> "Сейчас любые правила можно менять сразу."
-                            StrictModeType.CHALLENGE -> "Чтобы сделать проще, сначала выполни текущее задание."
-                            StrictModeType.FREEZE -> "Настройки закрыты до конца таймера. Усложнять всё ещё можно."
-                            StrictModeType.COOLDOWN -> "Любое послабление сработает через $COOLDOWN_DELAY_MINUTES минут."
+                        text = when {
+                            !settings.blockingEnabled -> "Включи защиту приложений выше, чтобы активировать защиту настроек."
+                            effectiveStrict == StrictModeType.OFF -> "Сейчас любые правила можно менять сразу."
+                            effectiveStrict == StrictModeType.CHALLENGE -> "Чтобы сделать проще, сначала выполни текущее задание."
+                            effectiveStrict == StrictModeType.FREEZE -> "Настройки закрыты до конца таймера. Усложнять всё ещё можно."
+                            else -> "Любое послабление сработает через $COOLDOWN_DELAY_MINUTES минут."
                         },
                         fontSize = 12.sp,
                         color = MbTextSecondary
@@ -461,7 +480,9 @@ fun AppsScreen(
                                 color = if (selected) accentColor.copy(alpha = 0.2f) else Color.Transparent,
                                 border = BorderStroke(
                                     width = 1.dp,
-                                    color = if (selected) accentColor else MbTextSecondary.copy(alpha = 0.4f)
+                                    color = if (selected) accentColor else MbTextSecondary.copy(
+                                        alpha = if (settings.blockingEnabled) 0.4f else 0.2f
+                                    )
                                 ),
                                 modifier = Modifier
                                     .weight(1f)
@@ -469,6 +490,14 @@ fun AppsScreen(
                                     .clickable {
                                         if (mode == effectiveStrict) return@clickable
                                         when {
+                                            !settings.blockingEnabled -> {
+                                                Toast.makeText(
+                                                    context,
+                                                    "Сначала включи защиту приложений",
+                                                    Toast.LENGTH_SHORT
+                                                ).show()
+                                            }
+
                                             isFreezeActive -> showFreezeBlockedDialog = true
 
                                             mode == StrictModeType.FREEZE -> {
@@ -506,7 +535,11 @@ fun AppsScreen(
                                     text = mode.shortTitle,
                                     fontSize = 11.sp,
                                     fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                    color = if (selected) accentColor else MbTextSecondary,
+                                    color = when {
+                                        selected -> accentColor
+                                        settings.blockingEnabled -> MbTextSecondary
+                                        else -> MbTextSecondary.copy(alpha = 0.5f)
+                                    },
                                     textAlign = TextAlign.Center,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
@@ -546,7 +579,7 @@ fun AppsScreen(
                     }
 
                     // Баннер активного ожидания (режим «Пауза 15 минут»)
-                    val pending = settings.pendingAction
+                    val pending = if (settings.blockingEnabled) settings.pendingAction else null
                     if (pending != null) {
                         Spacer(modifier = Modifier.height(10.dp))
                         val remSec = settings.remainingPendingSeconds(nowMillis)
