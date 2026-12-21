@@ -25,13 +25,17 @@ jobs:
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
-          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
-            mkdir -p "$HOME/.android"
-            echo "$ANDROID_KEYSTORE_BASE64" | tr -d '\n\r ' | base64 -d > "$HOME/.android/debug.keystore"
-            echo "Постоянный ключ подписи успешно восстановлен."
-          else
-            echo "Секрет ANDROID_KEYSTORE_BASE64 не задан — используется временный ключ."
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "::error::Секрет ANDROID_KEYSTORE_BASE64 пуст или не найден в Repository secrets!"
+            exit 1
           fi
+          KEYSTORE_DIR="$HOME/.android"
+          mkdir -p "$KEYSTORE_DIR"
+          echo "$ANDROID_KEYSTORE_BASE64" | tr -d '\n\r ' | base64 -d > "$KEYSTORE_DIR/debug.keystore"
+          echo "ANDROID_USER_HOME=$KEYSTORE_DIR" >> "$GITHUB_ENV"
+          echo "Размер ключа: $(wc -c < "$KEYSTORE_DIR/debug.keystore") байт"
+          echo "Проверка ключа (ожидается пароль android, alias androiddebugkey):"
+          keytool -list -v -keystore "$KEYSTORE_DIR/debug.keystore" -storepass android -alias androiddebugkey 2>&1 | grep -iE "SHA256|keytool error|error" | head -n 5 || true
 
       - name: Accept Android SDK licenses
         run: |
@@ -51,6 +55,15 @@ jobs:
             ./gradlew assembleDebug --stacktrace --no-daemon
           else
             gradle assembleDebug --stacktrace --no-daemon
+          fi
+
+      - name: Print final APK signature (SHA-256)
+        run: |
+          if [ -n "$ANDROID_HOME" ]; then
+            APKSIGNER="$(ls -1d "$ANDROID_HOME"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -n 1)"
+            if [ -n "$APKSIGNER" ]; then
+              "$APKSIGNER" verify --print-certs app/build/outputs/apk/debug/app-debug.apk | grep -iE "SHA-256|Signer"
+            fi
           fi
 
       - name: Upload app-debug.apk artifact
