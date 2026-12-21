@@ -116,6 +116,12 @@ class SettingsDataStore(context: Context) {
     suspend fun setBlockingEnabled(enabled: Boolean) {
         dataStore.edit { prefs ->
             prefs[Keys.BLOCKING_ENABLED] = enabled
+            // Если защита выключена — строгий режим и очередь изменений тоже сбрасываются
+            if (!enabled) {
+                prefs[Keys.STRICT_MODE] = StrictModeType.OFF.name
+                prefs[Keys.FREEZE_UNTIL_MILLIS] = 0L
+                prefs[Keys.PENDING_ACTION_SERIALIZED] = ""
+            }
         }
         AppLogger.i("SettingsDataStore", "Блокировка ${if (enabled) "включена" else "выключена"}")
     }
@@ -243,6 +249,18 @@ class SettingsDataStore(context: Context) {
         }
     }
 
+    suspend fun resetStrictModeWhenProtectionOff() {
+        dataStore.edit { prefs ->
+            val blockingOn = prefs[Keys.BLOCKING_ENABLED] ?: false
+            if (!blockingOn) {
+                prefs[Keys.STRICT_MODE] = StrictModeType.OFF.name
+                prefs[Keys.FREEZE_UNTIL_MILLIS] = 0L
+                prefs[Keys.PENDING_ACTION_SERIALIZED] = ""
+            }
+        }
+        AppLogger.i("SettingsDataStore", "Строгий режим сброшен, так как защита выключена")
+    }
+
     suspend fun schedulePendingAction(action: PendingAction, delayMinutes: Int = 15) {
         val executeAt = System.currentTimeMillis() + delayMinutes.coerceIn(1, 180) * 60_000L
         val scheduled = action.copy(executeAtMillis = executeAt)
@@ -295,6 +313,8 @@ class SettingsDataStore(context: Context) {
         when (action.type) {
             GuardedActionType.DISABLE_BLOCKING -> {
                 prefs[Keys.BLOCKING_ENABLED] = false
+                prefs[Keys.STRICT_MODE] = StrictModeType.OFF.name
+                prefs[Keys.FREEZE_UNTIL_MILLIS] = 0L
             }
 
             GuardedActionType.UNBLOCK_APP -> {
