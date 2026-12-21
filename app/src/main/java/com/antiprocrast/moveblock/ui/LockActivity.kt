@@ -1,5 +1,6 @@
 package com.antiprocrast.moveblock.ui
 
+import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.drawable.Drawable
@@ -14,7 +15,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.lifecycleScope
 import com.antiprocrast.moveblock.data.AppSettings
+import com.antiprocrast.moveblock.data.GuardedActionType
 import com.antiprocrast.moveblock.data.InstalledAppsRepository
+import com.antiprocrast.moveblock.data.PendingAction
 import com.antiprocrast.moveblock.data.SettingsDataStore
 import com.antiprocrast.moveblock.logging.AppLogger
 import com.antiprocrast.moveblock.service.AppMonitorService
@@ -33,6 +36,8 @@ class LockActivity : ComponentActivity() {
     private var blockedLabelState by mutableStateOf("")
     private var blockedIconState by mutableStateOf<Drawable?>(null)
     private var isTestModeState by mutableStateOf(false)
+    private var isConfirmModeState by mutableStateOf(false)
+    private var pendingConfirmAction by mutableStateOf<PendingAction?>(null)
     private var settingsState by mutableStateOf<AppSettings?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -46,7 +51,6 @@ class LockActivity : ComponentActivity() {
         appsRepository = InstalledAppsRepository(this)
         readIntent(intent)
 
-        // Перехват кнопки «Назад» — возврат на рабочий стол, а не в заблокированное приложение
         onBackPressedDispatcher.addCallback(
             this,
             object : OnBackPressedCallback(true) {
@@ -70,19 +74,36 @@ class LockActivity : ComponentActivity() {
                     targetForMode = { mode -> settings.targetFor(mode) },
                     unlockDurationMinutes = settings.unlockDurationMinutes,
                     isTestMode = isTestModeState,
+                    isConfirmMode = isConfirmModeState,
+                    confirmDescription = pendingConfirmAction?.description,
                     onUnlocked = { completedMode ->
                         lifecycleScope.launch {
-                            if (isTestModeState) {
-                                AppLogger.i(TAG, "Тест режима ${completedMode.name} успешно пройден")
-                            } else if (blockedPackageState.isNotBlank()) {
-                                settingsStore.grantTemporaryUnlock(
-                                    packageName = blockedPackageState,
-                                    durationMinutes = settings.unlockDurationMinutes
-                                )
-                                AppLogger.i(
-                                    TAG,
-                                    "Выполнено ${completedMode.name} — разблокировано '$blockedPackageState'"
-                                )
+                            when {
+                                isConfirmModeState -> {
+                                    val action = pendingConfirmAction
+                                    if (action != null) {
+                                        settingsStore.applyGuardedAction(action)
+                                        AppLogger.i(
+                                            TAG,
+                                            "Подтверждено заданием ${completedMode.name}: ${action.description}"
+                                        )
+                                    }
+                                }
+
+                                isTestModeState -> {
+                                    AppLogger.i(TAG, "Тест режима ${completedMode.name} успешно пройден")
+                                }
+
+                                blockedPackageState.isNotBlank() -> {
+                                    settingsStore.grantTemporaryUnlock(
+                                        packageName = blockedPackageState,
+                                        durationMinutes = settings.unlockDurationMinutes
+                                    )
+                                    AppLogger.i(
+                                        TAG,
+                                        "Выполнено ${completedMode.name} — разблокировано '$blockedPackageState'"
+                                    )
+                                }
                             }
                             delay(1_100L)
                             finish()
@@ -108,7 +129,7 @@ class LockActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         isVisible = true
-        currentBlockedPackage = if (isTestModeState) null else blockedPackageState
+        currentBlockedPackage = if (isTestModeState || isConfirmModeState) null else blockedPackageState
     }
 
     override fun onPause() {
@@ -117,7 +138,7 @@ class LockActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        if (!isTestModeState && currentBlockedPackage == blockedPackageState) {
+        if (!isTestModeState && !isConfirmModeState && currentBlockedPackage == blockedPackageState) {
             currentBlockedPackage = null
         }
         isVisible = false
@@ -126,24 +147,48 @@ class LockActivity : ComponentActivity() {
 
     private fun readIntent(intent: Intent?) {
         val isTest = intent?.getBooleanExtra(EXTRA_TEST_MODE, false) ?: false
+        val isConfirm = intent?.getBooleanExtra(EXTRA_CONFIRM_MODE, false) ?: false
         val pkg = intent?.getStringExtra(AppMonitorService.EXTRA_BLOCKED_PACKAGE).orEmpty()
+
         isTestModeState = isTest
-        blockedPackageState = pkg
-        blockedLabelState = when {
-            isTest -> "Проверка упражнения"
-            pkg.isNotBlank() -> appsRepository.getAppLabel(pkg)
-            else -> "Приложение"
-        }
-        blockedIconState = if (!isTest && pkg.isNotBlank()) {
-            runCatching { packageManager.getApplicationIcon(pkg) }.getOrNull()
+        isConfirmModeState = isConfirm
+
+        if (isConfirm) {
+            val type = GuardedActionType.fromName(intent?.getStringExtra(EXTRA_ACTION_TYPE))
+            val strVal = intent?.getStringExtra(EXTRA_ACTION_STR).orEmpty()
+            val intVal = intent?.getIntExtra(EXTRA_ACTION_INT, 0) ?: 0
+            val desc = intent?.getStringExtra(EXTRA_ACTION_DESC).orEmpty()
+            pendingConfirmAction = type?.let {
+                PendingAction(
+                    type = it,
+                    strValue = strVal,
+                    intValue = intVal,
+                    description = desc
+                )
+            }
+            blockedPackageState = ""
+            blockedLabelState = desc.ifBlank { "Изменение настроек" }
+            blockedIconState = null
+            currentBlockedPackage = null
         } else {
-            null
+            pendingConfirmAction = null
+            blockedPackageState = pkg
+            blockedLabelState = when {
+                isTest -> "Проверка упражнения"
+                pkg.isNotBlank() -> appsRepository.getAppLabel(pkg)
+                else -> "Приложение"
+            }
+            blockedIconState = if (!isTest && pkg.isNotBlank()) {
+                runCatching { packageManager.getApplicationIcon(pkg) }.getOrNull()
+            } else {
+                null
+            }
+            currentBlockedPackage = if (isTest) null else pkg.ifBlank { null }
         }
-        currentBlockedPackage = if (isTest) null else pkg.ifBlank { null }
     }
 
     private fun navigateToHome() {
-        if (isTestModeState) {
+        if (isTestModeState || isConfirmModeState) {
             finish()
             return
         }
@@ -158,6 +203,11 @@ class LockActivity : ComponentActivity() {
     companion object {
         private const val TAG = "LockActivity"
         const val EXTRA_TEST_MODE = "extra_test_mode"
+        const val EXTRA_CONFIRM_MODE = "extra_confirm_mode"
+        const val EXTRA_ACTION_TYPE = "extra_action_type"
+        const val EXTRA_ACTION_STR = "extra_action_str"
+        const val EXTRA_ACTION_INT = "extra_action_int"
+        const val EXTRA_ACTION_DESC = "extra_action_desc"
 
         @Volatile
         var isVisible: Boolean = false
@@ -166,5 +216,16 @@ class LockActivity : ComponentActivity() {
         @Volatile
         var currentBlockedPackage: String? = null
             private set
+
+        fun launchForConfirm(context: Context, action: PendingAction) {
+            val intent = Intent(context, LockActivity::class.java).apply {
+                putExtra(EXTRA_CONFIRM_MODE, true)
+                putExtra(EXTRA_ACTION_TYPE, action.type.name)
+                putExtra(EXTRA_ACTION_STR, action.strValue)
+                putExtra(EXTRA_ACTION_INT, action.intValue)
+                putExtra(EXTRA_ACTION_DESC, action.description)
+            }
+            context.startActivity(intent)
+        }
     }
 }
