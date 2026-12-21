@@ -32,17 +32,17 @@ class StepCounterManager(context: Context) : SensorEventListener {
     private val sensorManager =
         appContext.getSystemService(Context.SENSOR_SERVICE) as SensorManager
 
-    private val stepDetectorSensor: Sensor? =
-        sensorManager.getDefaultSensor(Sensor.TYPE_STEP_DETECTOR)
     private val stepCounterSensor: Sensor? =
         sensorManager.getDefaultSensor(Sensor.TYPE_STEP_COUNTER)
+    private val stepDetectorSensor: Sensor? =
+        sensorManager.getDefaultSensor(Sensor.TYPE_STEP_DETECTOR)
     private val accelerometerSensor: Sensor? =
         sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
 
     private val _state = MutableStateFlow(StepState())
     val state: StateFlow<StepState> = _state.asStateFlow()
 
-    // Отдельный scope, чтобы запись в DataStore завершалась даже при закрытии экрана
+    // Отдельный scope, чтобы запись в DataStore завершилась даже при закрытии экрана
     private val persistScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val stateLock = Any()
 
@@ -53,15 +53,20 @@ class StepCounterManager(context: Context) : SensorEventListener {
 
     @Volatile
     private var isStarted = false
-    private var activeSensorType: Int = -1
+    private var hwCounterRegistered = false
+    private var liveSensorType: Int = -1
 
-    // Общий прогресс шагов (сохраняется между сворачиваниями и в кармане)
+    // savedSteps — подтверждённые шаги (хранятся в DataStore, работают в кармане)
+    // livePendingSteps — мгновенные шаги для плавного отображения без задержки
+    // При каждом обновлении TYPE_STEP_COUNTER они сверяются без двойного счёта.
     private var savedSteps = 0
+    private var livePendingSteps = 0
     private var lastHardwareTotal = -1f
     private var hasActiveSession = false
 
-    // Для фоллбэка на акселерометр
+    // Фильтр акселерометра для плавного и чёткого определения шага
     private var gravityMagnitude = SensorManager.GRAVITY_EARTH
+    private var smoothedLinear = 0f
     private var aboveThreshold = false
     private var lastStepTimestampMs = 0L
 
@@ -70,11 +75,7 @@ class StepCounterManager(context: Context) : SensorEventListener {
 
         persistEnabled = persistProgress
         completedCleared = false
-        if (persistProgress) {
-            settingsStore = SettingsDataStore(appContext)
-        } else {
-            settingsStore = null
-        }
+        settingsStore = if (persistProgress) SettingsDataStore(appContext) else null
 
         startJob = persistScope.launch {
             if (persistProgress) {
@@ -82,6 +83,7 @@ class StepCounterManager(context: Context) : SensorEventListener {
                 synchronized(stateLock) {
                     if (restored != null && restored.isActive) {
                         savedSteps = restored.savedSteps
+                        livePendingSteps = 0
                         lastHardwareTotal = restored.lastHardwareTotal
                         hasActiveSession = true
                         AppLogger.i(
@@ -90,6 +92,7 @@ class StepCounterManager(context: Context) : SensorEventListener {
                         )
                     } else {
                         savedSteps = 0
+                        livePendingSteps = 0
                         lastHardwareTotal = -1f
                         hasActiveSession = false
                     }
@@ -97,145 +100,124 @@ class StepCounterManager(context: Context) : SensorEventListener {
             } else {
                 synchronized(stateLock) {
                     savedSteps = 0
+                    livePendingSteps = 0
                     lastHardwareTotal = -1f
                     hasActiveSession = false
                 }
             }
 
             withContext(Dispatchers.Main.immediate) {
-                registerBestSensor()
+                registerSensors()
             }
         }
     }
 
-    private fun registerBestSensor() {
+    private fun registerSensors() {
         val currentSaved = synchronized(stateLock) { savedSteps }
         val hasActivityPermission = PermissionHelper.hasActivityRecognitionPermission(appContext)
 
-        // Если телефон умеет аппаратный TYPE_STEP_COUNTER, для сохранения прогресса в кармане
-        // при выключенном экране лучше использовать именно его, когда он есть и активно сохранение.
-        if (hasActivityPermission) {
-            if (persistEnabled && stepCounterSensor != null) {
-                val registered = sensorManager.registerListener(
-                    this,
-                    stepCounterSensor,
-                    SensorManager.SENSOR_DELAY_FASTEST,
-                    0
-                )
-                if (registered) {
-                    isStarted = true
-                    activeSensorType = Sensor.TYPE_STEP_COUNTER
-                    _state.value = StepState(
-                        steps = currentSaved,
-                        sensorModeLabel = "Аппаратный шагомер",
-                        isUsingFallback = false,
-                        sensorAvailable = true
-                    )
-                    AppLogger.i(TAG, "Запущен TYPE_STEP_COUNTER (фон/сохранение активны, старт=$currentSaved)")
-                    return
-                }
-            }
+        hwCounterRegistered = false
+        liveSensorType = -1
+        resetAccelFilter()
 
-            if (stepDetectorSensor != null) {
-                val registered = sensorManager.registerListener(
-                    this,
-                    stepDetectorSensor,
-                    SensorManager.SENSOR_DELAY_FASTEST,
-                    0
-                )
-                if (registered) {
-                    isStarted = true
-                    activeSensorType = Sensor.TYPE_STEP_DETECTOR
-                    _state.value = StepState(
-                        steps = currentSaved,
-                        sensorModeLabel = "Детектор шагов",
-                        isUsingFallback = false,
-                        sensorAvailable = true
-                    )
-                    AppLogger.i(TAG, "Запущен TYPE_STEP_DETECTOR (старт=$currentSaved)")
-                    return
-                }
-            }
-
-            if (stepCounterSensor != null) {
-                val registered = sensorManager.registerListener(
-                    this,
-                    stepCounterSensor,
-                    SensorManager.SENSOR_DELAY_FASTEST,
-                    0
-                )
-                if (registered) {
-                    isStarted = true
-                    activeSensorType = Sensor.TYPE_STEP_COUNTER
-                    _state.value = StepState(
-                        steps = currentSaved,
-                        sensorModeLabel = "Аппаратный шагомер",
-                        isUsingFallback = false,
-                        sensorAvailable = true
-                    )
-                    AppLogger.i(TAG, "Запущен TYPE_STEP_COUNTER (старт=$currentSaved)")
-                    return
-                }
-            }
-        } else {
-            AppLogger.w(TAG, "Нет разрешения ACTIVITY_RECOGNITION — использую акселерометр")
+        // 1. Аппаратный TYPE_STEP_COUNTER — точный счёт в фоне и в кармане
+        if (hasActivityPermission && stepCounterSensor != null) {
+            hwCounterRegistered = sensorManager.registerListener(
+                this,
+                stepCounterSensor,
+                SensorManager.SENSOR_DELAY_FASTEST,
+                0
+            )
         }
 
-        if (accelerometerSensor != null) {
-            val registered = sensorManager.registerListener(
+        // 2. Мгновенный живой датчик для плавного отображения каждого шага без подвисаний
+        if (hasActivityPermission && stepDetectorSensor != null) {
+            val ok = sensorManager.registerListener(
+                this,
+                stepDetectorSensor,
+                SensorManager.SENSOR_DELAY_FASTEST,
+                0
+            )
+            if (ok) {
+                liveSensorType = Sensor.TYPE_STEP_DETECTOR
+            }
+        }
+
+        if (liveSensorType == -1 && accelerometerSensor != null) {
+            val ok = sensorManager.registerListener(
                 this,
                 accelerometerSensor,
                 SensorManager.SENSOR_DELAY_GAME,
                 0
             )
-            if (registered) {
-                isStarted = true
-                activeSensorType = Sensor.TYPE_ACCELEROMETER
-                _state.value = StepState(
-                    steps = currentSaved,
-                    sensorModeLabel = "Акселерометр",
-                    isUsingFallback = true,
-                    sensorAvailable = true
-                )
-                AppLogger.i(TAG, "Запущен фоллбэк TYPE_ACCELEROMETER (старт=$currentSaved)")
-                return
+            if (ok) {
+                liveSensorType = Sensor.TYPE_ACCELEROMETER
             }
         }
 
+        if (!hwCounterRegistered && liveSensorType == -1) {
+            _state.value = StepState(
+                steps = currentSaved,
+                sensorModeLabel = "Датчики шагов недоступны",
+                isUsingFallback = false,
+                sensorAvailable = false
+            )
+            AppLogger.e(TAG, "Ни один датчик шагов не доступен")
+            return
+        }
+
+        isStarted = true
+        val label = when {
+            hwCounterRegistered && liveSensorType != -1 -> "Шагомер (живой + фон)"
+            hwCounterRegistered -> "Аппаратный шагомер"
+            liveSensorType == Sensor.TYPE_STEP_DETECTOR -> "Детектор шагов"
+            else -> "Акселерометр"
+        }
+        val usingFallback = !hwCounterRegistered && liveSensorType == Sensor.TYPE_ACCELEROMETER
+
         _state.value = StepState(
             steps = currentSaved,
-            sensorModeLabel = "Датчики шагов недоступны",
-            isUsingFallback = false,
-            sensorAvailable = false
+            sensorModeLabel = label,
+            isUsingFallback = usingFallback,
+            sensorAvailable = true
         )
-        AppLogger.e(TAG, "Ни один датчик шагов не доступен")
+
+        AppLogger.i(
+            TAG,
+            "Шагомер запущен: hwCounter=$hwCounterRegistered, " +
+                "live=${sensorName(liveSensorType)}, старт=$currentSaved"
+        )
     }
 
     fun stop() {
         startJob?.cancel()
         startJob = null
 
-        if (isStarted) {
+        if (isStarted || hwCounterRegistered || liveSensorType != -1) {
             runCatching { sensorManager.unregisterListener(this) }
             isStarted = false
-            activeSensorType = -1
+            hwCounterRegistered = false
+            liveSensorType = -1
         }
 
         val shouldSave = synchronized(stateLock) {
+            livePendingSteps = 0
             persistEnabled && hasActiveSession && !completedCleared
         }
         if (shouldSave) {
             saveProgressAsync()
         }
-        AppLogger.d(TAG, "StepCounterManager остановлен (сохранено шагов: ${_state.value.steps})")
+        AppLogger.d(TAG, "StepCounterManager остановлен (сохранено: ${synchronized(stateLock) { savedSteps }})")
     }
 
     fun completeSession() {
         completedCleared = true
         synchronized(stateLock) {
             savedSteps = 0
+            livePendingSteps = 0
             lastHardwareTotal = -1f
             hasActiveSession = false
+            resetAccelFilter()
         }
         if (persistEnabled) {
             val store = settingsStore
@@ -251,11 +233,10 @@ class StepCounterManager(context: Context) : SensorEventListener {
     fun reset() {
         synchronized(stateLock) {
             savedSteps = 0
+            livePendingSteps = 0
             lastHardwareTotal = -1f
             hasActiveSession = false
-            aboveThreshold = false
-            lastStepTimestampMs = 0L
-            gravityMagnitude = SensorManager.GRAVITY_EARTH
+            resetAccelFilter()
         }
         _state.value = _state.value.copy(steps = 0)
         if (persistEnabled) {
@@ -272,105 +253,136 @@ class StepCounterManager(context: Context) : SensorEventListener {
     override fun onSensorChanged(event: SensorEvent?) {
         event ?: return
         when (event.sensor.type) {
-            Sensor.TYPE_STEP_DETECTOR -> {
-                if (activeSensorType != Sensor.TYPE_STEP_DETECTOR) return
-                val updated = synchronized(stateLock) {
-                    hasActiveSession = true
-                    savedSteps += 1
-                    savedSteps
-                }
-                _state.value = _state.value.copy(steps = updated)
-                saveProgressAsync()
-                if (updated <= 20 || updated % 10 == 0) {
-                    AppLogger.d(TAG, "STEP_DETECTOR: шагов $updated")
-                }
+            Sensor.TYPE_STEP_COUNTER -> {
+                if (!hwCounterRegistered) return
+                val total = event.values.firstOrNull() ?: return
+                handleHardwareCounter(total)
             }
 
-            Sensor.TYPE_STEP_COUNTER -> {
-                if (activeSensorType != Sensor.TYPE_STEP_COUNTER) return
-                val total = event.values.firstOrNull() ?: return
-
-                var updatedSteps = 0
-                var shouldEmit = false
-                var shouldSave = false
-                var logLine: String? = null
-
-                synchronized(stateLock) {
-                    if (!hasActiveSession || lastHardwareTotal < 0f) {
-                        // Новая сессия: запоминаем стартовую отметку аппаратного шагомера
-                        lastHardwareTotal = total
-                        hasActiveSession = true
-                        savedSteps = 0
-                        updatedSteps = 0
-                        shouldEmit = true
-                        shouldSave = true
-                        logLine = "STEP_COUNTER новая сессия: base=$total"
-                    } else if (total < lastHardwareTotal) {
-                        // Телефон перезагружался — сохраняем набранные шаги, обновляем базу
-                        lastHardwareTotal = total
-                        updatedSteps = savedSteps
-                        shouldSave = true
-                        logLine = "STEP_COUNTER сброс датчика (перезагрузка): сохраняем $savedSteps, newBase=$total"
-                    } else {
-                        val delta = (total - lastHardwareTotal).toInt()
-                        if (delta > 0) {
-                            savedSteps += delta
-                            lastHardwareTotal = total
-                            updatedSteps = savedSteps
-                            shouldEmit = true
-                            shouldSave = true
-                            logLine = "STEP_COUNTER +$delta (итого=$savedSteps, total=$total)"
-                        }
-                    }
-                }
-
-                if (logLine != null) {
-                    AppLogger.d(TAG, logLine!!)
-                }
-                if (shouldEmit) {
-                    _state.value = _state.value.copy(steps = updatedSteps)
-                }
-                if (shouldSave) {
-                    saveProgressAsync()
-                }
+            Sensor.TYPE_STEP_DETECTOR -> {
+                if (liveSensorType != Sensor.TYPE_STEP_DETECTOR) return
+                handleLiveStep("DETECTOR")
             }
 
             Sensor.TYPE_ACCELEROMETER -> {
-                if (activeSensorType != Sensor.TYPE_ACCELEROMETER) return
+                if (liveSensorType != Sensor.TYPE_ACCELEROMETER) return
                 if (event.values.size < 3) return
                 val x = event.values[0]
                 val y = event.values[1]
                 val z = event.values[2]
                 val magnitude = sqrt(x * x + y * y + z * z)
 
+                // Двухступенчатый фильтр: убираем гравитацию и резкие микро-удары
                 gravityMagnitude = GRAVITY_ALPHA * gravityMagnitude + (1f - GRAVITY_ALPHA) * magnitude
                 val linearAccel = magnitude - gravityMagnitude
-                val now = System.currentTimeMillis()
+                smoothedLinear = SMOOTH_ALPHA * smoothedLinear + (1f - SMOOTH_ALPHA) * linearAccel
 
-                if (!aboveThreshold && linearAccel > STEP_PEAK_THRESHOLD) {
+                val now = System.currentTimeMillis()
+                if (!aboveThreshold && smoothedLinear > STEP_PEAK_THRESHOLD) {
                     if (now - lastStepTimestampMs >= MIN_STEP_INTERVAL_MS) {
                         aboveThreshold = true
                         lastStepTimestampMs = now
-                        val updated = synchronized(stateLock) {
-                            hasActiveSession = true
-                            savedSteps += 1
-                            savedSteps
-                        }
-                        _state.value = _state.value.copy(steps = updated)
-                        saveProgressAsync()
-                        if (updated <= 20 || updated % 10 == 0) {
-                            AppLogger.d(TAG, "ACCELEROMETER: шагов $updated")
-                        }
+                        handleLiveStep("ACCEL")
                     }
-                } else if (aboveThreshold && linearAccel < STEP_RESET_THRESHOLD) {
+                } else if (aboveThreshold && smoothedLinear < STEP_RESET_THRESHOLD) {
                     aboveThreshold = false
                 }
             }
         }
     }
 
+    private fun handleHardwareCounter(total: Float) {
+        var displaySteps = 0
+        var shouldEmit = false
+        var shouldSave = false
+        var logLine: String? = null
+
+        synchronized(stateLock) {
+            if (!hasActiveSession || lastHardwareTotal < 0f) {
+                lastHardwareTotal = total
+                hasActiveSession = true
+                // Если живой датчик уже успел поймать пару шагов до первого ответа железа — не сбрасываем резко
+                displaySteps = savedSteps + livePendingSteps
+                shouldEmit = true
+                shouldSave = true
+                logLine = "STEP_COUNTER база: total=$total, saved=$savedSteps, live=$livePendingSteps"
+            } else if (total < lastHardwareTotal) {
+                // Перезагрузка телефона: сохраняем набранный прогресс, обновляем базу
+                lastHardwareTotal = total
+                shouldSave = true
+                logLine = "STEP_COUNTER сброс после перезагрузки: saved=$savedSteps, newBase=$total"
+            } else {
+                val delta = (total - lastHardwareTotal).toInt()
+                if (delta > 0) {
+                    savedSteps += delta
+                    livePendingSteps = (livePendingSteps - delta).coerceAtLeast(0)
+                    lastHardwareTotal = total
+                    displaySteps = savedSteps + livePendingSteps
+                    shouldEmit = true
+                    shouldSave = true
+                    logLine = "STEP_COUNTER +$delta (saved=$savedSteps, live=$livePendingSteps, показ=$displaySteps)"
+                }
+            }
+        }
+
+        if (logLine != null) {
+            AppLogger.d(TAG, logLine!!)
+        }
+        if (shouldEmit) {
+            _state.value = _state.value.copy(steps = displaySteps)
+        }
+        if (shouldSave) {
+            saveProgressAsync()
+        }
+    }
+
+    private fun handleLiveStep(source: String) {
+        var displaySteps: Int? = null
+        var shouldSave = false
+
+        synchronized(stateLock) {
+            if (hwCounterRegistered) {
+                // Гибридный режим: показываем шаги мгновенно, но не даём накрутить тряской больше 12 шагов вперёд
+                if (livePendingSteps < MAX_LIVE_AHEAD_STEPS) {
+                    livePendingSteps += 1
+                    displaySteps = savedSteps + livePendingSteps
+                }
+            } else {
+                // Чистый живой режим (нет аппаратного TYPE_STEP_COUNTER)
+                hasActiveSession = true
+                savedSteps += 1
+                displaySteps = savedSteps
+                shouldSave = true
+            }
+        }
+
+        val updated = displaySteps
+        if (updated != null) {
+            _state.value = _state.value.copy(steps = updated)
+            if (updated <= 20 || updated % 10 == 0) {
+                AppLogger.d(TAG, "LIVE($source): показ=$updated")
+            }
+        }
+        if (shouldSave) {
+            saveProgressAsync()
+        }
+    }
+
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {
         // Не требуется
+    }
+
+    private fun resetAccelFilter() {
+        gravityMagnitude = SensorManager.GRAVITY_EARTH
+        smoothedLinear = 0f
+        aboveThreshold = false
+        lastStepTimestampMs = 0L
+    }
+
+    private fun sensorName(type: Int): String = when (type) {
+        Sensor.TYPE_STEP_DETECTOR -> "STEP_DETECTOR"
+        Sensor.TYPE_ACCELEROMETER -> "ACCELEROMETER"
+        else -> "NONE"
     }
 
     private fun saveProgressAsync() {
@@ -398,9 +410,11 @@ class StepCounterManager(context: Context) : SensorEventListener {
 
     companion object {
         private const val TAG = "StepCounterManager"
-        private const val GRAVITY_ALPHA = 0.9f
-        private const val STEP_PEAK_THRESHOLD = 2.15f
-        private const val STEP_RESET_THRESHOLD = 0.65f
+        private const val MAX_LIVE_AHEAD_STEPS = 12
+        private const val GRAVITY_ALPHA = 0.88f
+        private const val SMOOTH_ALPHA = 0.55f
+        private const val STEP_PEAK_THRESHOLD = 1.65f
+        private const val STEP_RESET_THRESHOLD = 0.45f
         private const val MIN_STEP_INTERVAL_MS = 320L
     }
 }
