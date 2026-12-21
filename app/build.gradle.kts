@@ -22,6 +22,26 @@ android {
         }
     }
 
+    val ksPath = System.getenv("KEYSTORE_PATH")
+    val ksPassword = System.getenv("KEYSTORE_PASSWORD")
+    val ksAlias = System.getenv("KEY_ALIAS")
+    val ksKeyPassword = System.getenv("KEY_PASSWORD")?.takeIf { it.isNotBlank() } ?: ksPassword
+
+    signingConfigs {
+        if (!ksPath.isNullOrBlank() &&
+            !ksPassword.isNullOrBlank() &&
+            !ksAlias.isNullOrBlank() &&
+            file(ksPath).exists()
+        ) {
+            create("customDebug") {
+                storeFile = file(ksPath)
+                storePassword = ksPassword
+                keyAlias = ksAlias
+                keyPassword = ksKeyPassword
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
@@ -32,6 +52,9 @@ android {
         }
         debug {
             isDebuggable = true
+            signingConfigs.findByName("customDebug")?.let {
+                signingConfig = it
+            }
         }
     }
 
