@@ -78,7 +78,7 @@ class StepCounterManager(context: Context) : SensorEventListener {
                     activeSensorType = Sensor.TYPE_STEP_DETECTOR
                     _state.value = StepState(
                         steps = 0,
-                        sensorModeLabel = "Детектор шагов (TYPE_STEP_DETECTOR)",
+                        sensorModeLabel = "Детектор шагов",
                         isUsingFallback = false,
                         sensorAvailable = true
                     )
@@ -102,7 +102,7 @@ class StepCounterManager(context: Context) : SensorEventListener {
                     activeSensorType = Sensor.TYPE_STEP_COUNTER
                     _state.value = StepState(
                         steps = 0,
-                        sensorModeLabel = "Аппаратный шагомер (TYPE_STEP_COUNTER)",
+                        sensorModeLabel = "Аппаратный шагомер",
                         isUsingFallback = false,
                         sensorAvailable = true
                     )
@@ -127,7 +127,7 @@ class StepCounterManager(context: Context) : SensorEventListener {
                 activeSensorType = Sensor.TYPE_ACCELEROMETER
                 _state.value = StepState(
                     steps = 0,
-                    sensorModeLabel = "Акселерометр (фоллбэк)",
+                    sensorModeLabel = "Акселерометр",
                     isUsingFallback = true,
                     sensorAvailable = true
                 )
@@ -138,7 +138,7 @@ class StepCounterManager(context: Context) : SensorEventListener {
 
         _state.value = StepState(
             steps = 0,
-            sensorModeLabel = "Датчики шагов недоступны на устройстве",
+            sensorModeLabel = "Датчики шагов недоступны",
             isUsingFallback = false,
             sensorAvailable = false
         )
@@ -174,7 +174,6 @@ class StepCounterManager(context: Context) : SensorEventListener {
         when (event.sensor.type) {
             Sensor.TYPE_STEP_DETECTOR -> {
                 if (activeSensorType != Sensor.TYPE_STEP_DETECTOR) return
-                // Отсекаем любые события из буфера, созданные до нажатия start()
                 if (event.timestamp < registeredAtElapsedNanos) {
                     AppLogger.d(TAG, "Пропущено устаревшее событие TYPE_STEP_DETECTOR")
                     return
