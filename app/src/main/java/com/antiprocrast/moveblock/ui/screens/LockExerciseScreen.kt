@@ -21,11 +21,13 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DirectionsWalk
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -78,6 +80,8 @@ fun LockExerciseScreen(
     targetForMode: (UnlockMode) -> Int,
     unlockDurationMinutes: Int,
     isTestMode: Boolean,
+    isConfirmMode: Boolean = false,
+    confirmDescription: String? = null,
     onUnlocked: (UnlockMode) -> Unit,
     onGoHome: () -> Unit
 ) {
@@ -102,6 +106,11 @@ fun LockExerciseScreen(
         }.getOrNull()
     }
 
+    val subtitleText = when {
+        isConfirmMode -> "Выполни текущее задание, чтобы применить изменение"
+        else -> "Доступ откроется на $unlockDurationMinutes мин"
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -112,7 +121,9 @@ fun LockExerciseScreen(
             UnlockedSuccessOverlay(
                 appLabel = blockedAppLabel,
                 durationMinutes = unlockDurationMinutes,
-                isTestMode = isTestMode
+                isTestMode = isTestMode,
+                isConfirmMode = isConfirmMode,
+                confirmDescription = confirmDescription
             )
             return@Box
         }
@@ -132,7 +143,7 @@ fun LockExerciseScreen(
                     .background(MbSurface)
                     .padding(horizontal = 14.dp, vertical = 12.dp)
             ) {
-                if (appIconBitmap != null && !isTestMode) {
+                if (appIconBitmap != null && !isTestMode && !isConfirmMode) {
                     Image(
                         bitmap = appIconBitmap,
                         contentDescription = blockedAppLabel,
@@ -146,12 +157,14 @@ fun LockExerciseScreen(
                         modifier = Modifier
                             .size(40.dp)
                             .clip(RoundedCornerShape(10.dp))
-                            .background(Color(0x26F59E0B))
+                            .background(
+                                if (isConfirmMode) Color(0x2638BDF8) else Color(0x26F59E0B)
+                            )
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.Lock,
+                            imageVector = if (isConfirmMode) Icons.Rounded.Security else Icons.Rounded.Lock,
                             contentDescription = null,
-                            tint = MbWarning,
+                            tint = if (isConfirmMode) MbAccentBlue else MbWarning,
                             modifier = Modifier.size(22.dp)
                         )
                     }
@@ -159,22 +172,30 @@ fun LockExerciseScreen(
                 Spacer(modifier = Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = if (isTestMode) "Тестовый режим задания" else "Приложение заблокировано",
+                        text = when {
+                            isConfirmMode -> "Подтверждение изменения"
+                            isTestMode -> "Тестовый режим задания"
+                            else -> "Приложение заблокировано"
+                        },
                         fontSize = 12.sp,
-                        color = MbWarning,
+                        color = if (isConfirmMode) MbAccentBlue else MbWarning,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1
                     )
                     Text(
-                        text = blockedAppLabel,
-                        fontSize = 17.sp,
+                        text = if (isConfirmMode) {
+                            confirmDescription ?: "Изменение настроек"
+                        } else {
+                            blockedAppLabel
+                        },
+                        fontSize = if (isConfirmMode) 15.sp else 17.sp,
                         fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
-                if (!isTestMode && appIconBitmap != null) {
+                if (!isTestMode && !isConfirmMode && appIconBitmap != null) {
                     Icon(
                         imageVector = Icons.Rounded.Lock,
                         contentDescription = null,
@@ -191,7 +212,7 @@ fun LockExerciseScreen(
                 UnlockMode.STEPS -> {
                     StepsUnlockContent(
                         targetSteps = target,
-                        unlockDurationMinutes = unlockDurationMinutes,
+                        subtitleText = subtitleText,
                         onCompleted = {
                             if (!unlockedTriggered) {
                                 unlockedTriggered = true
@@ -206,6 +227,7 @@ fun LockExerciseScreen(
                     if (!hasCameraPermission) {
                         MissingCameraPermissionContent(
                             mode = activeMode,
+                            allowSwitchToSteps = !isConfirmMode,
                             onRequestCamera = {
                                 cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
                             },
@@ -218,7 +240,7 @@ fun LockExerciseScreen(
                         CameraUnlockContent(
                             mode = activeMode,
                             targetReps = target,
-                            unlockDurationMinutes = unlockDurationMinutes,
+                            subtitleText = subtitleText,
                             onCompleted = {
                                 if (!unlockedTriggered) {
                                     unlockedTriggered = true
@@ -244,14 +266,18 @@ fun LockExerciseScreen(
                 )
             ) {
                 Icon(
-                    imageVector = Icons.Rounded.Home,
+                    imageVector = if (isConfirmMode || isTestMode) Icons.Rounded.Close else Icons.Rounded.Home,
                     contentDescription = null,
                     tint = MbPrimary,
                     modifier = Modifier.size(18.dp)
                 )
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                    text = if (isTestMode) "Закрыть тест" else "Выйти на рабочий стол",
+                    text = when {
+                        isConfirmMode -> "Отменить и оставить как было"
+                        isTestMode -> "Закрыть тест"
+                        else -> "Выйти на рабочий стол"
+                    },
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1
                 )
@@ -263,7 +289,7 @@ fun LockExerciseScreen(
 @Composable
 private fun StepsUnlockContent(
     targetSteps: Int,
-    unlockDurationMinutes: Int,
+    subtitleText: String,
     onCompleted: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -305,7 +331,7 @@ private fun StepsUnlockContent(
         )
         Spacer(modifier = Modifier.height(4.dp))
         Text(
-            text = "Доступ откроется на $unlockDurationMinutes мин",
+            text = subtitleText,
             fontSize = 13.sp,
             color = MbTextSecondary,
             textAlign = TextAlign.Center
@@ -384,7 +410,7 @@ private fun StepsUnlockContent(
 private fun CameraUnlockContent(
     mode: UnlockMode,
     targetReps: Int,
-    unlockDurationMinutes: Int,
+    subtitleText: String,
     onCompleted: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -444,7 +470,11 @@ private fun CameraUnlockContent(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Column {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 8.dp)
+                    ) {
                         Text(
                             text = mode.title,
                             fontSize = 15.sp,
@@ -452,7 +482,7 @@ private fun CameraUnlockContent(
                             color = MaterialTheme.colorScheme.onSurface
                         )
                         Text(
-                            text = "Доступ на $unlockDurationMinutes мин",
+                            text = subtitleText,
                             fontSize = 12.sp,
                             color = MbTextSecondary
                         )
@@ -492,6 +522,7 @@ private fun CameraUnlockContent(
 @Composable
 private fun MissingCameraPermissionContent(
     mode: UnlockMode,
+    allowSwitchToSteps: Boolean,
     onRequestCamera: () -> Unit,
     onSwitchToSteps: () -> Unit,
     modifier: Modifier = Modifier
@@ -529,13 +560,15 @@ private fun MissingCameraPermissionContent(
         ) {
             Text("Разрешить камеру", fontWeight = FontWeight.Bold)
         }
-        Spacer(modifier = Modifier.height(10.dp))
-        OutlinedButton(
-            onClick = onSwitchToSteps,
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(12.dp)
-        ) {
-            Text("Выполнить шагомер вместо камеры")
+        if (allowSwitchToSteps) {
+            Spacer(modifier = Modifier.height(10.dp))
+            OutlinedButton(
+                onClick = onSwitchToSteps,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Text("Выполнить шагомер вместо камеры")
+            }
         }
     }
 }
@@ -544,7 +577,9 @@ private fun MissingCameraPermissionContent(
 private fun UnlockedSuccessOverlay(
     appLabel: String,
     durationMinutes: Int,
-    isTestMode: Boolean
+    isTestMode: Boolean,
+    isConfirmMode: Boolean,
+    confirmDescription: String?
 ) {
     Box(
         modifier = Modifier
@@ -561,7 +596,7 @@ private fun UnlockedSuccessOverlay(
             )
             Spacer(modifier = Modifier.height(16.dp))
             Text(
-                text = "Отлично! Задание выполнено",
+                text = if (isConfirmMode) "Готово! Изменение применено" else "Отлично! Задание выполнено",
                 fontSize = 24.sp,
                 fontWeight = FontWeight.ExtraBold,
                 color = MaterialTheme.colorScheme.onSurface,
@@ -569,10 +604,10 @@ private fun UnlockedSuccessOverlay(
             )
             Spacer(modifier = Modifier.height(8.dp))
             Text(
-                text = if (isTestMode) {
-                    "Тест успешно пройден!"
-                } else {
-                    "Доступ к «$appLabel» открыт на $durationMinutes мин"
+                text = when {
+                    isConfirmMode -> confirmDescription ?: "Настройки обновлены"
+                    isTestMode -> "Тест успешно пройден!"
+                    else -> "Доступ к «$appLabel» открыт на $durationMinutes мин"
                 },
                 fontSize = 15.sp,
                 color = MbPrimary,
