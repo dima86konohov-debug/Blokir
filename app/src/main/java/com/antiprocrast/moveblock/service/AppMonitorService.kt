@@ -57,8 +57,9 @@ class AppMonitorService : Service() {
     @Volatile
     private var lastKnownForegroundPkg: String? = null
 
-    // Время последнего РЕАЛЬНО обработанного события (а не текущего времени опроса!),
-    // чтобы не пропускать события, которые Android UsageStatsService сбросил с задержкой.
+    @Volatile
+    private var explicitStop: Boolean = false
+
     private var lastEventTimestamp: Long = 0L
     private var lastLoggedForegroundPkg: String? = null
     private var lastLaunchLockTimestamp: Long = 0L
@@ -88,6 +89,7 @@ class AppMonitorService : Service() {
         powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
         isScreenInteractive = powerManager.isInteractive
         lastEventTimestamp = 0L
+        explicitStop = false
         launcherPackages = resolveLauncherPackages()
 
         createNotificationChannel()
@@ -109,6 +111,7 @@ class AppMonitorService : Service() {
         )
 
         setRunningState(true)
+        ServiceWatchdog.schedulePeriodic(this)
         AppLogger.i(TAG, "AppMonitorService создан (launcher=$launcherPackages)")
 
         observeSettings()
@@ -117,14 +120,17 @@ class AppMonitorService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
+            explicitStop = true
             AppLogger.i(TAG, "Получена команда ACTION_STOP — остановка сервиса")
             stopForegroundAndSelf()
             return START_NOT_STICKY
         }
 
+        explicitStop = false
         val promoted = promoteToForeground(isActiveMonitoring = currentSettings.blockingEnabled)
         if (promoted) {
             setRunningState(true)
+            ServiceWatchdog.schedulePeriodic(this)
             AppLogger.i(
                 TAG,
                 "AppMonitorService активен (enabled=${currentSettings.blockingEnabled}, " +
@@ -134,15 +140,30 @@ class AppMonitorService : Service() {
         return START_STICKY
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
+        if (!explicitStop && currentSettings.blockingEnabled) {
+            AppLogger.i(TAG, "Приложение смахнуто из недавних — запуск перезапуска через сторож")
+            ServiceWatchdog.scheduleImmediateRestart(this)
+        }
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        val shouldRestart = !explicitStop && currentSettings.blockingEnabled
         setRunningState(false)
         monitorJob?.cancel()
         settingsJob?.cancel()
         serviceScope.cancel()
         runCatching { unregisterReceiver(screenReceiver) }
-        AppLogger.i(TAG, "AppMonitorService уничтожен")
+        if (shouldRestart) {
+            AppLogger.w(TAG, "AppMonitorService уничтожен системой — ставлю быстрый перезапуск")
+            ServiceWatchdog.scheduleImmediateRestart(this)
+        } else {
+            ServiceWatchdog.cancelAll(this)
+            AppLogger.i(TAG, "AppMonitorService остановлен штатно")
+        }
         super.onDestroy()
     }
 
@@ -156,6 +177,11 @@ class AppMonitorService : Service() {
 
                 if (wasEnabled != updated.blockingEnabled) {
                     updateNotification(updated.blockingEnabled)
+                    if (!updated.blockingEnabled) {
+                        ServiceWatchdog.cancelAll(this@AppMonitorService)
+                    } else {
+                        ServiceWatchdog.schedulePeriodic(this@AppMonitorService)
+                    }
                     AppLogger.i(
                         TAG,
                         "Статус защиты изменён: ${if (updated.blockingEnabled) "ВКЛ" else "ВЫКЛ"}"
@@ -177,7 +203,18 @@ class AppMonitorService : Service() {
             var lastCleanupTime = 0L
             while (isActive) {
                 try {
+                    val now = System.currentTimeMillis()
                     val settings = currentSettings
+
+                    // Автоматически выполняем отложенные изменения «Пауза 15 мин» и снимаем истекшую заморозку прямо в фоне
+                    val pending = settings.pendingAction
+                    if (pending != null && pending.executeAtMillis <= now) {
+                        settingsStore.applyPendingActionIfDue()
+                    }
+                    if (settings.strictMode.name == "FREEZE" && settings.freezeUntilMillis <= now) {
+                        settingsStore.clearExpiredFreeze()
+                    }
+
                     if (!isScreenInteractive || !settings.blockingEnabled) {
                         delay(IDLE_POLL_INTERVAL_MS)
                         continue
@@ -189,7 +226,6 @@ class AppMonitorService : Service() {
                         continue
                     }
 
-                    val now = System.currentTimeMillis()
                     if (now - lastCleanupTime > 60_000L) {
                         settingsStore.clearExpiredUnlocks()
                         lastCleanupTime = now
@@ -407,7 +443,9 @@ class AppMonitorService : Service() {
     }
 
     private fun stopForegroundAndSelf() {
+        explicitStop = true
         setRunningState(false)
+        ServiceWatchdog.cancelAll(this)
         runCatching {
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         }
