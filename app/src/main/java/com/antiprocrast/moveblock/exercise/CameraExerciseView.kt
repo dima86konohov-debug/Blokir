@@ -1,6 +1,5 @@
 package com.antiprocrast.moveblock.exercise
 
-import android.content.Context
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
@@ -25,6 +24,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -45,8 +45,18 @@ fun CameraExerciseView(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val view = LocalView.current
     val lifecycleOwner = LocalLifecycleOwner.current
     var cameraError by remember { mutableStateOf<String?>(null) }
+
+    // Не даём экрану гаснуть и блокироваться, пока пользователь делает приседания или отжимания
+    DisposableEffect(view) {
+        val previous = view.keepScreenOn
+        view.keepScreenOn = true
+        onDispose {
+            view.keepScreenOn = previous
+        }
+    }
 
     val previewView = remember {
         PreviewView(context).apply {
@@ -215,7 +225,6 @@ fun CameraExerciseView(
                 )
             }
         } else {
-            // Индикатор статуса тела в кадре сверху
             val badgeBg = if (feedback.bodyInFrame) Color(0xCC065F46) else Color(0xCC92400E)
             val badgeText = if (feedback.bodyInFrame) {
                 val anglePart = feedback.currentAngle?.let { " • ${it.toInt()}°" } ?: ""
