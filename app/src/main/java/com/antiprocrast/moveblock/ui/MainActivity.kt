@@ -92,7 +92,6 @@ private fun MoveBlockMainScaffold(
         )
     }
 
-    // Обновляем статус разрешений при каждом возвращении в приложение
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
@@ -103,7 +102,6 @@ private fun MoveBlockMainScaffold(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    // Автосинхронизация фонового сервиса с настройкой и разрешениями
     LaunchedEffect(settings.blockingEnabled, permissions.requiredForBlockingGranted) {
         if (settings.blockingEnabled && permissions.requiredForBlockingGranted) {
             if (!AppMonitorService.isRunning) {
@@ -121,7 +119,7 @@ private fun MoveBlockMainScaffold(
                 title = {
                     Text(
                         text = when (currentTab) {
-                            MainTab.APPS -> "MoveBlock"
+                            MainTab.APPS -> "MoveToOpen"
                             MainTab.PERMISSIONS -> "Разрешения"
                             MainTab.LOGS -> "Логи и диагностика"
                         },
