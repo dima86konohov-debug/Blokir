@@ -1,9 +1,11 @@
 package com.antiprocrast.moveblock.exercise
 
 import com.antiprocrast.moveblock.data.UnlockMode
+import com.antiprocrast.moveblock.logging.AppLogger
 import com.google.mlkit.vision.pose.Pose
 import com.google.mlkit.vision.pose.PoseLandmark
 import kotlin.math.abs
+import kotlin.math.hypot
 
 data class PosePoint(
     val x: Float,
@@ -33,7 +35,7 @@ class ExerciseRepCounter(
     private val mode: UnlockMode,
     private val targetReps: Int
 ) {
-    private val angleSmoother = AngleSmoother(alpha = 0.45)
+    private val angleSmoother = AngleSmoother(alpha = 0.50)
     private var reps = 0
 
     // Состояние цикла повторения
@@ -42,16 +44,18 @@ class ExerciseRepCounter(
     private var armFrames = 0
     private var downFrames = 0
     private var upFrames = 0
+    private var missedFrames = 0
     private var lastRepTimestampMs = 0L
     private var downConfirmedTimestampMs = 0L
+    private var lastLogTimestampMs = 0L
 
     // Калибровка высоты бёдер для приседаний
     private var standingHipY: Float? = null
     private var standingThighLen: Float? = null
 
-    // Калибровка высоты плеч для отжиманий
+    // Калибровка высоты плеч и длины руки для отжиманий
     private var plankShoulderY: Float? = null
-    private var plankArmSpan: Float? = null
+    private var plankArmLength: Float? = null
 
     fun reset() {
         angleSmoother.reset()
@@ -61,12 +65,14 @@ class ExerciseRepCounter(
         armFrames = 0
         downFrames = 0
         upFrames = 0
+        missedFrames = 0
         lastRepTimestampMs = 0L
         downConfirmedTimestampMs = 0L
+        lastLogTimestampMs = 0L
         standingHipY = null
         standingThighLen = null
         plankShoulderY = null
-        plankArmSpan = null
+        plankArmLength = null
     }
 
     fun processPose(
@@ -182,7 +188,6 @@ class ExerciseRepCounter(
         val currentThighLen = (currentKneeY - currentHipY).coerceAtLeast(1f)
         val now = System.currentTimeMillis()
 
-        // Калибровка положения стоя (чтобы случайный наклон или вставание не давали +1)
         if (!armed) {
             if (angle >= SQUAT_UP_ANGLE && currentKneeY > currentHipY) {
                 armFrames += 1
@@ -225,7 +230,6 @@ class ExerciseRepCounter(
         var phaseText: String
 
         if (!isDown) {
-            // Плавно подстраиваем эталон, когда человек стоит ровно
             if (angle >= SQUAT_UP_ANGLE && abs(hipDrop) < baseThighLen * 0.28f) {
                 standingHipY = baseHipY * 0.88f + currentHipY * 0.12f
                 standingThighLen = baseThighLen * 0.88f + currentThighLen * 0.12f
@@ -304,39 +308,45 @@ class ExerciseRepCounter(
 
         val rawAngle: Double
         val currentShoulderY: Float
-        val currentWristY: Float
+        val currentArmLength: Float
 
         when {
             leftOk && rightOk -> {
                 val leftAngle = PoseMath.calculateLandmarkAngle(lShoulder!!, lElbow!!, lWrist!!)
                 val rightAngle = PoseMath.calculateLandmarkAngle(rShoulder!!, rElbow!!, rWrist!!)
+                val leftLen = armSegmentLength(lShoulder, lElbow, lWrist)
+                val rightLen = armSegmentLength(rShoulder, rElbow, rWrist)
                 rawAngle = (leftAngle + rightAngle) / 2.0
                 currentShoulderY = (lShoulder.position.y + rShoulder.position.y) / 2f
-                currentWristY = (lWrist.position.y + rWrist.position.y) / 2f
+                currentArmLength = ((leftLen + rightLen) / 2f).coerceAtLeast(1f)
             }
 
             leftOk -> {
                 rawAngle = PoseMath.calculateLandmarkAngle(lShoulder!!, lElbow!!, lWrist!!)
                 currentShoulderY = lShoulder.position.y
-                currentWristY = lWrist.position.y
+                currentArmLength = armSegmentLength(lShoulder, lElbow, lWrist).coerceAtLeast(1f)
             }
 
             rightOk -> {
                 rawAngle = PoseMath.calculateLandmarkAngle(rShoulder!!, rElbow!!, rWrist!!)
                 currentShoulderY = rShoulder.position.y
-                currentWristY = rWrist.position.y
+                currentArmLength = armSegmentLength(rShoulder, rElbow, rWrist).coerceAtLeast(1f)
             }
 
             else -> {
-                downFrames = 0
-                upFrames = 0
-                armFrames = 0
+                // Прощаем до 3 пропущенных кадров, чтобы не сбрасывать повтор внизу
+                missedFrames += 1
+                if (missedFrames > PUSHUP_GRACE_FRAMES) {
+                    downFrames = 0
+                    upFrames = 0
+                    armFrames = 0
+                }
                 return PoseFeedback(
                     reps = reps,
                     target = targetReps,
                     bodyInFrame = false,
                     currentAngle = null,
-                    phaseText = "Поставьте телефон на пол под углом — видны плечи, локти и кисти",
+                    phaseText = "Поставьте телефон на пол сбоку/под углом — видны плечи, локти и кисти",
                     isDownPhase = isDown,
                     poseSnapshot = snapshot,
                     completed = false
@@ -344,18 +354,19 @@ class ExerciseRepCounter(
             }
         }
 
+        missedFrames = 0
         val angle = angleSmoother.update(rawAngle)
-        val currentArmSpan = (currentWristY - currentShoulderY).coerceAtLeast(1f)
         val now = System.currentTimeMillis()
 
-        // Калибровка упора лёжа (плечи выше кистей, руки выпрямлены)
+        // Калибровка упора лёжа (просто выпрямленные руки — без жёсткого условия по оси Y)
         if (!armed) {
-            if (angle >= PUSHUP_UP_ANGLE && currentWristY > currentShoulderY) {
+            if (angle >= PUSHUP_UP_ANGLE) {
                 armFrames += 1
                 if (armFrames >= PUSHUP_ARM_FRAMES) {
                     armed = true
                     plankShoulderY = currentShoulderY
-                    plankArmSpan = currentArmSpan
+                    plankArmLength = currentArmLength
+                    AppLogger.d(TAG, "PUSHUP armed: angle=${angle.toInt()}°, shoulderY=$currentShoulderY, armLen=$currentArmLength")
                     return PoseFeedback(
                         reps = reps,
                         target = targetReps,
@@ -375,27 +386,43 @@ class ExerciseRepCounter(
                 target = targetReps,
                 bodyInFrame = true,
                 currentAngle = angle.toFloat(),
-                phaseText = "Встаньте в упор лёжа на прямых руках",
+                phaseText = "Встаньте в упор лёжа на прямых руках (${angle.toInt()}°)",
                 isDownPhase = false,
                 poseSnapshot = snapshot,
                 completed = false
             )
         }
 
-        val baseShoulderY = plankShoulderY ?: currentShoulderY
-        val baseArmSpan = plankArmSpan ?: currentArmSpan
+        val prevShoulderY = plankShoulderY ?: currentShoulderY
+        val prevArmLen = plankArmLength ?: currentArmLength
+
+        // Самокоррекция верхней точки планки: самое высокое положение плеч (минимальный Y)
+        val baseShoulderY = if (angle >= PUSHUP_UP_ANGLE) {
+            val updated = minOf(prevShoulderY, currentShoulderY) * 0.6f + currentShoulderY * 0.4f
+            plankShoulderY = updated
+            plankArmLength = prevArmLen * 0.85f + currentArmLength * 0.15f
+            updated
+        } else {
+            prevShoulderY
+        }
+
+        val baseArmLen = plankArmLength ?: currentArmLength
         val shoulderDrop = currentShoulderY - baseShoulderY
-        val hasRealBodyDrop = shoulderDrop >= baseArmSpan * PUSHUP_MIN_SHOULDER_DROP_RATIO
+        val dropRatio = shoulderDrop / baseArmLen.coerceAtLeast(1f)
+        val hasRealBodyDrop = dropRatio >= PUSHUP_MIN_SHOULDER_DROP_RATIO
+
+        if (now - lastLogTimestampMs >= 1_500L) {
+            lastLogTimestampMs = now
+            AppLogger.d(
+                TAG,
+                "PUSHUP: angle=${angle.toInt()}°, drop=${String.format("%.2f", dropRatio)}, " +
+                    "isDown=$isDown, reps=$reps"
+            )
+        }
 
         var phaseText: String
 
         if (!isDown) {
-            // Плавно подстраиваем эталон в верхней точке упора лёжа
-            if (angle >= PUSHUP_UP_ANGLE && abs(shoulderDrop) < baseArmSpan * 0.25f) {
-                plankShoulderY = baseShoulderY * 0.88f + currentShoulderY * 0.12f
-                plankArmSpan = baseArmSpan * 0.88f + currentArmSpan * 0.12f
-            }
-
             if (angle <= PUSHUP_DOWN_ANGLE && hasRealBodyDrop) {
                 downFrames += 1
                 if (downFrames >= PUSHUP_DOWN_CONFIRM_FRAMES) {
@@ -410,9 +437,9 @@ class ExerciseRepCounter(
             } else {
                 downFrames = 0
                 phaseText = if (angle <= PUSHUP_DOWN_ANGLE && !hasRealBodyDrop) {
-                    "Опустите корпус к полу (нужно реальное отжимание)"
+                    "Опустите корпус к полу"
                 } else {
-                    "Согните локти ниже ${PUSHUP_DOWN_ANGLE.toInt()}°"
+                    "Согните локти (${angle.toInt()}° → <${PUSHUP_DOWN_ANGLE.toInt()}°)"
                 }
             }
         } else {
@@ -425,13 +452,14 @@ class ExerciseRepCounter(
                     downFrames = 0
                     lastRepTimestampMs = now
                     reps += 1
+                    AppLogger.i(TAG, "PUSHUP +1 -> $reps/$targetReps (angle=${angle.toInt()}°)")
                     phaseText = if (reps >= targetReps) "Задание выполнено!" else "+1 отжимание!"
                 } else {
-                    phaseText = "Выпрямляйте руки до конца..."
+                    phaseText = "Выпрямляйте руки..."
                 }
             } else {
                 upFrames = 0
-                phaseText = "Внизу! Выпрямляйте руки"
+                phaseText = "Внизу! Выпрямляйте руки (${angle.toInt()}° → >${PUSHUP_UP_ANGLE.toInt()}°)"
             }
         }
 
@@ -445,6 +473,22 @@ class ExerciseRepCounter(
             poseSnapshot = snapshot,
             completed = reps >= targetReps
         )
+    }
+
+    private fun armSegmentLength(
+        shoulder: PoseLandmark,
+        elbow: PoseLandmark,
+        wrist: PoseLandmark
+    ): Float {
+        val upper = hypot(
+            (elbow.position.x - shoulder.position.x).toDouble(),
+            (elbow.position.y - shoulder.position.y).toDouble()
+        )
+        val lower = hypot(
+            (wrist.position.x - elbow.position.x).toDouble(),
+            (wrist.position.y - elbow.position.y).toDouble()
+        )
+        return (upper + lower).toFloat()
     }
 
     private fun buildSnapshot(
@@ -477,7 +521,9 @@ class ExerciseRepCounter(
     }
 
     companion object {
-        // Сбалансированные пороги для приседаний
+        private const val TAG = "ExerciseRepCounter"
+
+        // Приседания (не трогали — сбалансированные пороги)
         private const val SQUAT_MIN_LIKELIHOOD = 0.50f
         private const val SQUAT_SINGLE_SIDE_LIKELIHOOD = 0.60f
         private const val SQUAT_DOWN_ANGLE = 105.0
@@ -491,15 +537,16 @@ class ExerciseRepCounter(
         private const val SQUAT_MIN_DOWN_TO_UP_MS = 200L
         private const val SQUAT_MIN_INTERVAL_MS = 750L
 
-        // Сбалансированные пороги для отжиманий
-        private const val PUSHUP_MIN_LIKELIHOOD = 0.48f
-        private const val PUSHUP_DOWN_ANGLE = 105.0
-        private const val PUSHUP_UP_ANGLE = 148.0
-        private const val PUSHUP_MIN_SHOULDER_DROP_RATIO = 0.16f
+        // Отжимания (облегчены углы + устойчивая проверка опускания корпуса по длине руки)
+        private const val PUSHUP_MIN_LIKELIHOOD = 0.40f
+        private const val PUSHUP_DOWN_ANGLE = 115.0
+        private const val PUSHUP_UP_ANGLE = 140.0
+        private const val PUSHUP_MIN_SHOULDER_DROP_RATIO = 0.11f
         private const val PUSHUP_ARM_FRAMES = 1
         private const val PUSHUP_DOWN_CONFIRM_FRAMES = 2
         private const val PUSHUP_UP_CONFIRM_FRAMES = 1
-        private const val PUSHUP_MIN_INTERVAL_MS = 650L
+        private const val PUSHUP_GRACE_FRAMES = 3
+        private const val PUSHUP_MIN_INTERVAL_MS = 500L
 
         private val SQUAT_JOINT_IDS = setOf(
             PoseLandmark.LEFT_HIP,
