@@ -5,6 +5,7 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.os.SystemClock
 import com.antiprocrast.moveblock.data.SettingsDataStore
 import com.antiprocrast.moveblock.logging.AppLogger
 import com.antiprocrast.moveblock.permissions.PermissionHelper
@@ -57,9 +58,12 @@ class StepCounterManager(context: Context) : SensorEventListener {
     private var accelRegistered = false
 
     private var savedSteps = 0
-    private var livePendingSteps = 0
     private var lastHardwareTotal = -1f
     private var hasActiveSession = false
+
+    // Скользящее окно для фильтрации быстрой тряски/взмахов рукой (> 3 шагов/сек)
+    private val hwEventHistory = ArrayDeque<Pair<Long, Int>>()
+    private var lastHwEventElapsedMs = 0L
 
     // Используется ТОЛЬКО если на телефоне нет ни одного аппаратного датчика шагов
     private var gravityMagnitude = SensorManager.GRAVITY_EARTH
@@ -81,7 +85,6 @@ class StepCounterManager(context: Context) : SensorEventListener {
                 synchronized(stateLock) {
                     if (restored != null && restored.isActive) {
                         savedSteps = restored.savedSteps
-                        livePendingSteps = 0
                         lastHardwareTotal = restored.lastHardwareTotal
                         hasActiveSession = true
                         AppLogger.i(
@@ -90,17 +93,17 @@ class StepCounterManager(context: Context) : SensorEventListener {
                         )
                     } else {
                         savedSteps = 0
-                        livePendingSteps = 0
                         lastHardwareTotal = -1f
                         hasActiveSession = false
                     }
+                    resetShakeWindowLocked()
                 }
             } else {
                 synchronized(stateLock) {
                     savedSteps = 0
-                    livePendingSteps = 0
                     lastHardwareTotal = -1f
                     hasActiveSession = false
+                    resetShakeWindowLocked()
                 }
             }
 
@@ -119,7 +122,7 @@ class StepCounterManager(context: Context) : SensorEventListener {
         accelRegistered = false
         resetAccelFilter()
 
-        // 1. Аппаратный TYPE_STEP_COUNTER — точный счёт без ложных взмахов рукой (работает и в кармане)
+        // 1. Строгий приоритет: чистый аппаратный TYPE_STEP_COUNTER
         if (hasActivityPermission && stepCounterSensor != null) {
             hwCounterRegistered = sensorManager.registerListener(
                 this,
@@ -129,8 +132,8 @@ class StepCounterManager(context: Context) : SensorEventListener {
             )
         }
 
-        // 2. Аппаратный TYPE_STEP_DETECTOR (если есть в устройстве — тоже без ложных взмахов)
-        if (hasActivityPermission && stepDetectorSensor != null) {
+        // 2. TYPE_STEP_DETECTOR подключаем ТОЛЬКО если нет TYPE_STEP_COUNTER
+        if (!hwCounterRegistered && hasActivityPermission && stepDetectorSensor != null) {
             detectorRegistered = sensorManager.registerListener(
                 this,
                 stepDetectorSensor,
@@ -139,7 +142,7 @@ class StepCounterManager(context: Context) : SensorEventListener {
             )
         }
 
-        // 3. Акселерометр подключаем ТОЛЬКО если нет ни TYPE_STEP_COUNTER, ни TYPE_STEP_DETECTOR
+        // 3. Акселерометр — только крайний резерв, если нет ни одного аппаратного датчика шагов
         if (!hwCounterRegistered && !detectorRegistered && accelerometerSensor != null) {
             accelRegistered = sensorManager.registerListener(
                 this,
@@ -162,7 +165,6 @@ class StepCounterManager(context: Context) : SensorEventListener {
 
         isStarted = true
         val label = when {
-            hwCounterRegistered && detectorRegistered -> "Шагомер (живой + фон)"
             hwCounterRegistered -> "Аппаратный шагомер"
             detectorRegistered -> "Детектор шагов"
             else -> "Акселерометр (резерв)"
@@ -195,23 +197,26 @@ class StepCounterManager(context: Context) : SensorEventListener {
         }
 
         val shouldSave = synchronized(stateLock) {
-            livePendingSteps = 0
+            resetShakeWindowLocked()
             resetAccelFilter()
             persistEnabled && hasActiveSession && !completedCleared
         }
         if (shouldSave) {
             saveProgressAsync()
         }
-        AppLogger.d(TAG, "StepCounterManager остановлен (сохранено: ${synchronized(stateLock) { savedSteps }})")
+        AppLogger.d(
+            TAG,
+            "StepCounterManager остановлен (сохранено: ${synchronized(stateLock) { savedSteps }})"
+        )
     }
 
     fun completeSession() {
         completedCleared = true
         synchronized(stateLock) {
             savedSteps = 0
-            livePendingSteps = 0
             lastHardwareTotal = -1f
             hasActiveSession = false
+            resetShakeWindowLocked()
             resetAccelFilter()
         }
         if (persistEnabled) {
@@ -228,9 +233,9 @@ class StepCounterManager(context: Context) : SensorEventListener {
     fun reset() {
         synchronized(stateLock) {
             savedSteps = 0
-            livePendingSteps = 0
             lastHardwareTotal = -1f
             hasActiveSession = false
+            resetShakeWindowLocked()
             resetAccelFilter()
         }
         _state.value = _state.value.copy(steps = 0)
@@ -256,7 +261,7 @@ class StepCounterManager(context: Context) : SensorEventListener {
 
             Sensor.TYPE_STEP_DETECTOR -> {
                 if (!detectorRegistered) return
-                handleHardwareDetectorStep()
+                handleSimpleStep("STEP_DETECTOR")
             }
 
             Sensor.TYPE_ACCELEROMETER -> {
@@ -288,9 +293,9 @@ class StepCounterManager(context: Context) : SensorEventListener {
                         lastStepTimestampMs = now
 
                         if (accelStreak == RHYTHM_CONFIRM_STEPS) {
-                            repeat(RHYTHM_CONFIRM_STEPS) { handleAccelStep() }
+                            repeat(RHYTHM_CONFIRM_STEPS) { handleSimpleStep("ACCEL") }
                         } else if (accelStreak > RHYTHM_CONFIRM_STEPS) {
-                            handleAccelStep()
+                            handleSimpleStep("ACCEL")
                         }
                     }
                 } else if (aboveThreshold && smoothedLinear < STEP_RESET_THRESHOLD) {
@@ -301,6 +306,7 @@ class StepCounterManager(context: Context) : SensorEventListener {
     }
 
     private fun handleHardwareCounter(total: Float) {
+        val nowElapsed = SystemClock.elapsedRealtime()
         var displaySteps = 0
         var shouldEmit = false
         var shouldSave = false
@@ -310,25 +316,60 @@ class StepCounterManager(context: Context) : SensorEventListener {
             if (!hasActiveSession || lastHardwareTotal < 0f) {
                 lastHardwareTotal = total
                 hasActiveSession = true
-                displaySteps = savedSteps + livePendingSteps
+                lastHwEventElapsedMs = nowElapsed
+                hwEventHistory.clear()
+                displaySteps = savedSteps
                 shouldEmit = true
                 shouldSave = true
                 logLine = "STEP_COUNTER база: total=$total, saved=$savedSteps"
             } else if (total < lastHardwareTotal) {
                 // После перезагрузки телефона сохраняем набранный прогресс и обновляем базу
                 lastHardwareTotal = total
+                lastHwEventElapsedMs = nowElapsed
+                hwEventHistory.clear()
                 shouldSave = true
                 logLine = "STEP_COUNTER сброс после перезагрузки: saved=$savedSteps, newBase=$total"
             } else {
                 val delta = (total - lastHardwareTotal).toInt()
                 if (delta > 0) {
-                    savedSteps += delta
-                    livePendingSteps = (livePendingSteps - delta).coerceAtLeast(0)
+                    val dt = if (lastHwEventElapsedMs > 0L) {
+                        nowElapsed - lastHwEventElapsedMs
+                    } else {
+                        Long.MAX_VALUE
+                    }
+                    lastHwEventElapsedMs = nowElapsed
+
+                    // Всегда сдвигаем базу на новое total, чтобы отброшенные взмахи не накопились
                     lastHardwareTotal = total
-                    displaySteps = savedSteps + livePendingSteps
-                    shouldEmit = true
                     shouldSave = true
-                    logLine = "STEP_COUNTER +$delta (итого=$displaySteps, total=$total)"
+
+                    if (dt > POCKET_BATCH_GAP_MS && delta > MAX_STEPS_IN_RATE_WINDOW) {
+                        // Пачка шагов из кармана после паузы — принимаем полностью
+                        hwEventHistory.clear()
+                        savedSteps += delta
+                        displaySteps = savedSteps
+                        shouldEmit = true
+                        logLine = "STEP_COUNTER (из кармана) +$delta (итого=$displaySteps, total=$total)"
+                    } else {
+                        // Очищаем окно старше 2 секунд
+                        while (hwEventHistory.isNotEmpty() &&
+                            nowElapsed - hwEventHistory.first().first > RATE_WINDOW_MS
+                        ) {
+                            hwEventHistory.removeFirst()
+                        }
+                        hwEventHistory.addLast(nowElapsed to delta)
+                        val windowSteps = hwEventHistory.sumOf { it.second }
+
+                        if (windowSteps > MAX_STEPS_IN_RATE_WINDOW) {
+                            logLine = "STEP_COUNTER отброшено (быстрая тряска): +$delta " +
+                                "($windowSteps шагов за 2с, лимит=$MAX_STEPS_IN_RATE_WINDOW)"
+                        } else {
+                            savedSteps += delta
+                            displaySteps = savedSteps
+                            shouldEmit = true
+                            logLine = "STEP_COUNTER +$delta (итого=$displaySteps, total=$total)"
+                        }
+                    }
                 }
             }
         }
@@ -344,32 +385,7 @@ class StepCounterManager(context: Context) : SensorEventListener {
         }
     }
 
-    private fun handleHardwareDetectorStep() {
-        val displaySteps: Int
-        var shouldSave = false
-
-        synchronized(stateLock) {
-            if (hwCounterRegistered) {
-                livePendingSteps += 1
-                displaySteps = savedSteps + livePendingSteps
-            } else {
-                hasActiveSession = true
-                savedSteps += 1
-                displaySteps = savedSteps
-                shouldSave = true
-            }
-        }
-
-        _state.value = _state.value.copy(steps = displaySteps)
-        if (displaySteps <= 20 || displaySteps % 10 == 0) {
-            AppLogger.d(TAG, "STEP_DETECTOR: показ=$displaySteps")
-        }
-        if (shouldSave) {
-            saveProgressAsync()
-        }
-    }
-
-    private fun handleAccelStep() {
+    private fun handleSimpleStep(source: String) {
         val updated = synchronized(stateLock) {
             hasActiveSession = true
             savedSteps += 1
@@ -377,13 +393,18 @@ class StepCounterManager(context: Context) : SensorEventListener {
         }
         _state.value = _state.value.copy(steps = updated)
         if (updated <= 20 || updated % 10 == 0) {
-            AppLogger.d(TAG, "ACCEL: шагов=$updated")
+            AppLogger.d(TAG, "$source: шагов=$updated")
         }
         saveProgressAsync()
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {
         // Не требуется
+    }
+
+    private fun resetShakeWindowLocked() {
+        hwEventHistory.clear()
+        lastHwEventElapsedMs = 0L
     }
 
     private fun resetAccelFilter() {
@@ -419,6 +440,13 @@ class StepCounterManager(context: Context) : SensorEventListener {
 
     companion object {
         private const val TAG = "StepCounterManager"
+
+        // Фильтр быстрой тряски для аппаратного TYPE_STEP_COUNTER
+        private const val RATE_WINDOW_MS = 2_000L
+        private const val MAX_STEPS_IN_RATE_WINDOW = 6
+        private const val POCKET_BATCH_GAP_MS = 2_500L
+
+        // Резервный акселерометр
         private const val GRAVITY_ALPHA = 0.90f
         private const val SMOOTH_ALPHA = 0.60f
         private const val STEP_PEAK_THRESHOLD = 3.60f
